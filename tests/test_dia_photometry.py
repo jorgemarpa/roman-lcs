@@ -502,17 +502,25 @@ def test_plot_diagnostics_5x3_layout_direct_and_dia(tmp_path):
     assert hasattr(ext, "dia_model_cube")
     assert ext.dia_model_cube.shape == (16, 25, 25)
 
+    from unittest.mock import patch
+    from roman_lcs.scripts import extract_lightcurve as el_mod
+
     dq_cube = np.zeros((16, 25, 25), dtype=np.int32)
     dq_cube[:, 4, 4] = 513  # non-zero bitmask
     png_dia = tmp_path / "diag_dia.png"
-    plot_diagnostics(
-        extractor=ext,
-        target_idx=0,
-        epsf_model=ext.prf_model.epsf,
-        output_png=str(png_dia),
-        dq_3d=dq_cube,
-        random_seed=7,
-    )
+    with patch.object(el_mod, "plot_img_aperture", wraps=el_mod.plot_img_aperture) as mock_pia:
+        plot_diagnostics(
+            extractor=ext,
+            target_idx=0,
+            epsf_model=ext.prf_model.epsf,
+            output_png=str(png_dia),
+            dq_3d=dq_cube,
+            random_seed=7,
+        )
+        assert mock_pia.call_count == 1
+        call_kw = mock_pia.call_args.kwargs
+        assert call_kw["aperture_mask"] is not None
+        assert call_kw["aperture_mask"].shape == (25, 25)
     assert png_dia.is_file() and png_dia.stat().st_size > 10_000
 
     # Case 2: Direct-only (do_dia=False) without explicit dq_3d

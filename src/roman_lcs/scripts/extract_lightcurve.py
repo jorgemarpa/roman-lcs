@@ -22,12 +22,18 @@ from astropy.visualization import simple_norm
 from astropy.wcs import WCS
 from matplotlib import colors as mcolors
 from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 from roman_cuts.com import make_cutout, query_mast_files
 from roman_cuts.com.io import _open_asdf
 from roman_epsf import load_epsf
 
 from roman_lcs import LCExtractor, PhotutilsPSFAdapter
-from roman_lcs.utils import convert_abmag_to_l2_flux
+from roman_lcs.catalog import (
+    find_catalog_path,
+    format_coord_id,
+    load_catalog,
+)
+from roman_lcs.utils import convert_abmag_to_l2_flux, plot_img_aperture
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("roman_lc_extract")
@@ -138,14 +144,6 @@ def normalize_detector(detector_arg: Union[str, int]) -> Tuple[int, str]:
     else:
         det_int = int(det_str)
     return det_int, f"wfi{det_int:02d}"
-
-
-def format_coord_id(ra: float, dec: float) -> str:
-    """Format sky coordinates as an IAU-style 'J{HHMMSS.ss}{signDDMMSS.s}' identifier."""
-    coord = SkyCoord(ra=float(ra) * u.deg, dec=float(dec) * u.deg, frame="icrs")
-    ra_str = coord.ra.to_string(unit=u.hourangle, sep="", precision=2, pad=True)
-    dec_str = coord.dec.to_string(unit=u.deg, sep="", precision=1, pad=True, alwayssign=True)
-    return f"J{ra_str}{dec_str}"
 
 
 def format_source_id_tag(
@@ -397,55 +395,21 @@ def find_catalog(
     pid: int,
     detector_int: int,
     data_dir: Optional[str] = None,
+    phot_meta: Optional[Dict[str, Any]] = None,
+    l2_files: Optional[List[str]] = None,
+    filter_name: Optional[str] = None,
 ) -> Tuple[pd.DataFrame, str]:
-    """Load local source catalog matching PID and detector within project directory."""
-    expected_name = f"{pid:05d}_sca{detector_int:02d}_clean_export.csv"
-    pid_dir = resolve_pid_dir(pid, data_dir=data_dir)
-    search_dirs = [
-        os.path.join(pid_dir, "catalogs"),
-        pid_dir,
-    ]
-    if data_dir and os.path.isdir(data_dir) and data_dir not in search_dirs:
-        search_dirs.append(data_dir)
-
-    # 1. Exact match
-    for root in search_dirs:
-        if root and os.path.isdir(root):
-            p = os.path.join(root, expected_name)
-            if os.path.isfile(p):
-                log.info(f"Found catalog at {p}")
-                return pd.read_csv(p), p
-            p_rec = glob.glob(os.path.join(root, "**", expected_name), recursive=True)
-            if p_rec:
-                log.info(f"Found catalog at {p_rec[0]}")
-                return pd.read_csv(p_rec[0]), p_rec[0]
-
-    # 2. Relaxed matching for CSV or Parquet catalogs
-    patterns = [
-        f"*{pid:05d}*sca{detector_int:02d}*.csv",
-        f"*{pid:05d}*wfi{detector_int:02d}*.csv",
-        f"*{pid}*sca{detector_int:02d}*.csv",
-        f"*{pid}*wfi{detector_int:02d}*.csv",
-        f"*sca{detector_int:02d}*.csv",
-        f"*wfi{detector_int:02d}*.csv",
-        f"*sca{detector_int:02d}*.parquet",
-        f"*wfi{detector_int:02d}*.parquet",
-    ]
-    for root in search_dirs:
-        if root and os.path.isdir(root):
-            for pat in patterns:
-                matches = glob.glob(os.path.join(root, pat)) or glob.glob(os.path.join(root, "**", pat), recursive=True)
-                if matches:
-                    matches.sort()
-                    match_path = matches[0]
-                    log.info(f"Found catalog at {match_path}")
-                    if match_path.endswith(".parquet"):
-                        return pd.read_parquet(match_path), match_path
-                    return pd.read_csv(match_path), match_path
-
-    raise FileNotFoundError(
-        f"Could not find catalog file '{expected_name}' for PID {pid}, SCA {detector_int:02d} in {pid_dir}."
+    """Load and standardize source catalog matching PID and detector."""
+    df = load_catalog(
+        source=None,
+        pid=pid,
+        detector=detector_int,
+        filter_name=filter_name,
+        data_dir=data_dir,
+        l2_files=l2_files,
+        phot_meta=phot_meta,
     )
+    return df, str(df.attrs.get("catalog_path", ""))
 
 
 def _lookup_catalog_photometry(
@@ -456,12 +420,18 @@ def _lookup_catalog_photometry(
     f_up = filter_code.upper()
     col_map = {str(c).lower(): c for c in source_row.index}
 
-    mag_candidates = [f"{f_low}_mag", f"mag_{f_low}", f_low, f"{f_up.lower()}_abmag"]
+    mag_candidates = [f"{f_low}_ab_mag", f"{f_low}_mag", f"mag_{f_low}", f_low, f"{f_up.lower()}_abmag"]
     for key in mag_candidates:
         if key in col_map:
             val = source_row[col_map[key]]
             if val is not None and np.isfinite(val):
                 return f"{float(val):.2f} mag"
+
+    inst_key = f"{f_low}_inst_mag"
+    if inst_key in col_map:
+        val = source_row[col_map[inst_key]]
+        if val is not None and np.isfinite(val):
+            return f"{float(val):.2f} mag (inst)"
 
     flux_candidates = [f"{f_low}_flux", f"flux_{f_low}"]
     if fallback_flux_col is not None and fallback_flux_col.lower().startswith(f_low):
@@ -685,33 +655,49 @@ def plot_diagnostics(
         bbox={"boxstyle": "round,pad=0.55", "facecolor": "#f6f8fa", "edgecolor": "#cbd5e1"},
     )
 
-    # Row 0, Col 1: Image at random epoch with aperture_snr overlay (no DQ markers)
+    # Row 0, Col 1: Image at random epoch with aperture_snr overlay via plot_img_aperture (no DQ markers)
     ax_cut = fig.add_subplot(gs[0, 1])
     img_rand = extractor.flux_3d[t_rand]
     norm_cut = _safe_asinh_norm(img_rand)
-    im0 = ax_cut.imshow(img_rand, origin="lower", cmap="viridis", norm=norm_cut)
-    plt.colorbar(im0, ax=ax_cut, fraction=0.046, pad=0.04, label="Flux [DN/s]")
 
     srow, scol = extractor.pixel_coordinates(frame_index=t_rand)
     col_min = extractor.column[t_rand].min()
     row_min = extractor.row[t_rand].min()
     scol_plot = scol - col_min if np.nanmean(scol) >= col_min else scol
     srow_plot = srow - row_min if np.nanmean(srow) >= row_min else srow
-    ax_cut.scatter(scol_plot, srow_plot, marker=".", s=22, color="cyan", label="Sources")
-    ax_cut.scatter(
-        scol_plot[target_idx], srow_plot[target_idx], marker="x", s=80, color="red", label="Target"
-    )
+
+    snr_mask_2d = None
     if "aperture_snr" in t_lcs and "aperture_mask" in t_lcs["aperture_snr"]:
-        snr_m = np.asarray(t_lcs["aperture_snr"]["aperture_mask"][t_rand], dtype=float).reshape(ny, nx)
-        ax_cut.contour(snr_m, levels=[0.5], colors="lime", linewidths=1.5)
-        snr_handle = Line2D([0], [0], color="lime", lw=1.5, label="SNR Aperture")
-        handles, labels = ax_cut.get_legend_handles_labels()
-        ax_cut.legend(handles + [snr_handle], labels + ["SNR Aperture"], loc="upper right", fontsize=7.5)
-    else:
-        ax_cut.legend(loc="upper right", fontsize=7.5)
-    ax_cut.set_title(f"Cutout Image (Epoch {t_rand})")
-    ax_cut.set_xlabel("Pixel Column")
-    ax_cut.set_ylabel("Pixel Row")
+        snr_mask_2d = np.asarray(t_lcs["aperture_snr"]["aperture_mask"][t_rand], dtype=bool).reshape(ny, nx)
+
+    plot_img_aperture(
+        img=img_rand,
+        aperture_mask=snr_mask_2d,
+        cbar=True,
+        ax=ax_cut,
+        corner=(0, 0),
+        marker=(float(srow_plot[target_idx]), float(scol_plot[target_idx])),
+        title=f"Cutout Image (Epoch {t_rand})",
+        cnorm=norm_cut,
+        cmap="viridis",
+    )
+
+    other_mask = np.arange(len(scol_plot)) != target_idx
+    if np.any(other_mask):
+        ax_cut.scatter(scol_plot[other_mask], srow_plot[other_mask], marker=".", s=22, color="cyan", zorder=2)
+
+    legend_handles = [
+        Line2D([0], [0], marker="x", color="deeppink", lw=0, ms=7, mew=1.5, label="Target"),
+    ]
+    if np.any(other_mask):
+        legend_handles.append(
+            Line2D([0], [0], marker=".", color="none", markerfacecolor="cyan", markeredgecolor="cyan", ms=6, label="Sources")
+        )
+    if snr_mask_2d is not None:
+        legend_handles.append(
+            Patch(edgecolor="deeppink", facecolor="none", lw=1.2, label="SNR Aperture")
+        )
+    ax_cut.legend(handles=legend_handles, loc="upper right", fontsize=7.5)
 
     # Row 0, Col 2: Pixel DQ mask at random epoch (log-bitmask)
     ax_dq = fig.add_subplot(gs[0, 2])
@@ -956,26 +942,19 @@ def extract_lightcurve(
     with _open_asdf(l2_files[0]) as af:
         phot_dict = af["roman"]["meta"]["photometry"].copy()
 
-    # 3. Load catalog and convert magnitudes to L2 DN/s flux
-    if catalog is not None:
-        if not os.path.isfile(catalog):
-            raise FileNotFoundError(f"Catalog file not found: {catalog}")
-        resolved_cat_path = os.path.abspath(catalog)
-        log.info(f"Loading catalog from {resolved_cat_path}")
-        if resolved_cat_path.endswith(".parquet"):
-            cat_df = pd.read_parquet(resolved_cat_path)
-        else:
-            cat_df = pd.read_csv(resolved_cat_path)
-    else:
-        cat_df, resolved_cat_path = find_catalog(
-            pid=pid,
-            detector_int=det_int,
-        )
+    # 3. Load standardized catalog and ensure filter flux column exists
+    cat_df = load_catalog(
+        source=catalog,
+        pid=pid,
+        detector=det_int,
+        filter_name=filter_upper,
+        l2_files=l2_files,
+        phot_meta=phot_dict,
+    )
+    resolved_cat_path = str(cat_df.attrs.get("catalog_path", catalog or ""))
 
-    mag_col = f"{filter_lower}_mag"
+    mag_col = f"{filter_lower}_ab_mag"
     flux_col = f"{filter_lower}_flux"
-    if mag_col in cat_df.columns and flux_col not in cat_df.columns:
-        cat_df[flux_col] = convert_abmag_to_l2_flux(cat_df[mag_col], meta=phot_dict)
 
     # 4. Extract cutouts using roman-cuts
     log.info(f"Extracting {cutout_size}x{cutout_size} cutouts across {len(l2_files)} exposures...")

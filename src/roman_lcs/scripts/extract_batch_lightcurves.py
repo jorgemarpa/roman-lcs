@@ -34,20 +34,18 @@ from roman_cuts.com.io import _open_asdf
 from roman_epsf import load_epsf
 
 from roman_lcs import LCExtractor, PhotutilsPSFAdapter
+from roman_lcs.catalog import format_coord_id, load_catalog
 from roman_lcs.scripts.extract_lightcurve import (
     GWCSAdapter,
     build_output_filename,
     extract_exec_plan_from_asdf_names,
-    find_catalog,
     find_epsf_path,
     find_l2_files,
-    format_coord_id,
     normalize_detector,
     plot_diagnostics,
     resolve_catalog_target_id,
     resolve_pid_dir,
 )
-from roman_lcs.utils import convert_abmag_to_l2_flux
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("roman_lc_extract_batch")
@@ -529,27 +527,25 @@ def extract_batch_lightcurves(
     log.info(f"Loading global ePSF model from {epsf_path}...")
     epsf_model, _ = load_epsf(epsf_path)
 
-    # 6. Load Source Catalog Once & Precalculate L2 Fluxes
-    if catalog is not None and os.path.isfile(catalog):
-        cat_df = pd.read_csv(catalog, low_memory=False)
-        cat_path = catalog
-    else:
-        cat_df, cat_path = find_catalog(pid=pid, detector_int=det_int, data_dir=data_dir)
-    log.info(f"Loaded source catalog with {len(cat_df):,} sources from {cat_path}")
-
-    # Read reference photometric zero point
+    # 6. Read reference photometric zero point & load standardized source catalog once
     with _open_asdf(l2_files[0]) as af:
-        phot_meta = af["roman"]["meta"].get("photometry", {})
-        phot_dict = {
-            "conversion_megajanskys": phot_meta.get("conversion_megajanskys", 1.0),
-            "pixelarea_steradians": phot_meta.get("pixelarea_steradians", 1.0),
-        }
+        phot_dict = dict(af["roman"]["meta"].get("photometry", {}))
+
+    cat_df = load_catalog(
+        source=catalog,
+        pid=pid,
+        detector=det_int,
+        filter_name=filter_upper,
+        data_dir=data_dir,
+        l2_files=l2_files,
+        phot_meta=phot_dict,
+    )
+    cat_path = str(cat_df.attrs.get("catalog_path", catalog or ""))
+    log.info(f"Loaded standardized source catalog with {len(cat_df):,} sources from {cat_path}")
 
     filter_lower = filter_upper.lower()
-    mag_col = f"{filter_lower}_mag"
+    mag_col = f"{filter_lower}_ab_mag"
     flux_col = f"{filter_lower}_flux"
-    if mag_col in cat_df.columns and flux_col not in cat_df.columns:
-        cat_df[flux_col] = convert_abmag_to_l2_flux(cat_df[mag_col], meta=phot_dict)
 
     # 7. Batch Cutout Slicing across all pending targets
     target_ras = [t["ra"] for t in pending_targets]

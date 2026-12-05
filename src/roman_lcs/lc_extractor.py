@@ -460,6 +460,8 @@ class LCExtractor(Machine):
         mask : numpy.ndarray
             Boolean mask with rejected pixels
         """
+        if self.sources_mag_column not in self.sources.columns:
+            return np.zeros_like(self.ra[0], dtype=bool)
         bright_mask = self.sources[self.sources_mag_column] <= magnitude_limit
 
         mask = np.array([
@@ -996,11 +998,14 @@ class LCExtractor(Machine):
             if coords == "pixel":
                 srow = srow + self.row[frame_index].min()
                 scol = scol + self.column[frame_index].min()
-            # marker size correlates with source magnitude
-            size = self.sources.loc[:, self.sources_mag_column].to_numpy(dtype=float)  # type: ignore
-            size = np.clip(size, 15.0, 23.0)
-            size = (23 - size) / (23 - 15)
-            size = 10 + (50 - 10) * size
+            # marker size correlates with source magnitude when available
+            if self.sources_mag_column in self.sources.columns:
+                size = self.sources.loc[:, self.sources_mag_column].to_numpy(dtype=float)  # type: ignore
+                size = np.clip(size, 15.0, 23.0)
+                size = (23 - size) / (23 - 15)
+                size = 10 + (50 - 10) * size
+            else:
+                size = 25.0
             ax.scatter(
                 scol,
                 srow,

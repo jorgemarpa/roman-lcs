@@ -1259,7 +1259,7 @@ def plot_img_aperture(
         extent=extent,
     )
     if cbar:
-        plt.colorbar(im, location="right", shrink=0.8, label="Flux [DN/s]")
+        plt.colorbar(im, ax=ax, location="right", shrink=0.8, label="Flux [DN/s]")
     if marker is not None:
         ax.scatter(marker[1], marker[0], marker="x", c="deeppink", alpha=1, s=50)
 
@@ -1582,6 +1582,74 @@ def convert_abmag_to_l2_flux(
         conversion_megajanskys=conversion_megajanskys,
         pixelarea_steradians=pixelarea_steradians,
     )
+
+
+def convert_instmag_to_l2_flux(
+    inst_mag: Union[float, np.ndarray],
+    inst_mag_err: Optional[Union[float, np.ndarray]] = None,
+    zeropoint_ab: Optional[float] = None,
+    meta: Optional[Union[Dict[str, Any], Any]] = None,
+    conversion_megajanskys: Optional[float] = None,
+    pixelarea_steradians: Optional[float] = None,
+    flux_scale: float = 1.0,
+) -> Union[
+    Union[float, np.ndarray], Tuple[Union[float, np.ndarray], Union[float, np.ndarray]]
+]:
+    """
+    Convert Roman instrumental magnitude(s) (e.g. from ``MATCHUP.MASTER.XYM``)
+    to L2 calibrated image flux units (DN/s).
+
+    Parameters
+    ----------
+    inst_mag : float or array-like
+        Instrumental magnitude value(s) (e.g. ``-2.5 * log10(flux_rate)``).
+    inst_mag_err : float or array-like, optional
+        Uncertainty on the instrumental magnitude.
+    zeropoint_ab : float, optional
+        Optional offset ``m_AB = inst_mag + zeropoint_ab``; when supplied, delegates
+        to :func:`convert_abmag_to_l2_flux` using ``meta`` calibration.
+    meta : dict, astropy.table.Table, or asdf.AsdfFile, optional
+        Metadata container holding Roman photometry attributes (used when ``zeropoint_ab``
+        is provided).
+    conversion_megajanskys : float, optional
+        Explicit conversion factor from DN/s to MJy/sr (when ``zeropoint_ab`` is provided).
+    pixelarea_steradians : float, optional
+        Explicit average pixel solid angle in steradians (when ``zeropoint_ab`` is provided).
+    flux_scale : float, default=1.0
+        Multiplicative scale applied to ``10**(-0.4 * inst_mag)`` when ``zeropoint_ab`` is None.
+
+    Returns
+    -------
+    flux_dn_s : float or np.ndarray
+        Flux in L2 image units (DN/s).
+    flux_err_dn_s : float or np.ndarray (optional)
+        Flux uncertainty in DN/s (only returned if ``inst_mag_err`` is provided).
+    """
+    mag_arr = np.asarray(inst_mag, dtype=float)
+    if zeropoint_ab is not None:
+        ab_mag = mag_arr + float(zeropoint_ab)
+        if np.ndim(inst_mag) == 0:
+            ab_mag = float(ab_mag)
+        return convert_abmag_to_l2_flux(
+            ab_mag=ab_mag,
+            ab_mag_err=inst_mag_err,
+            meta=meta,
+            conversion_megajanskys=conversion_megajanskys,
+            pixelarea_steradians=pixelarea_steradians,
+        )
+
+    flux_dn_s = float(flux_scale) * (10.0 ** (-0.4 * mag_arr))
+    if np.ndim(inst_mag) == 0:
+        flux_dn_s = float(flux_dn_s)
+
+    if inst_mag_err is not None:
+        err_arr = np.asarray(inst_mag_err, dtype=float)
+        flux_err_dn_s = flux_dn_s * (np.log(10.0) / 2.5) * err_arr
+        if np.ndim(inst_mag_err) == 0:
+            flux_err_dn_s = float(flux_err_dn_s)
+        return flux_dn_s, flux_err_dn_s
+
+    return flux_dn_s
 
 
 def _extract_time_and_flux(
