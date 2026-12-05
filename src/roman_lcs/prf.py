@@ -2,14 +2,20 @@
 Class to manage PSF loading and evaluation
 """
 import os
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 import numpy as np
 from astropy.io import fits
 
 # from astropy.convolution import Box2DKernel, convolve
 from scipy import interpolate
-from scipy.ndimage import convolve, gaussian_filter, uniform_filter
+from scipy.ndimage import (
+    convolve,
+    gaussian_filter,
+    map_coordinates,
+    spline_filter,
+    uniform_filter,
+)
 from stpsf import roman
 from tqdm import tqdm
 
@@ -394,6 +400,43 @@ class PhotutilsPSFAdapter:
         # Unit-flux normalized integral on detector pixels
         self.prf_sum = float(model.data.sum() / oversamp_area)
 
+        # Cache prefiltered spline coefficients when backed by a uniform RectBivariateSpline
+        self._has_fast_spline = False
+        self._spline_coeffs: Optional[np.ndarray] = None
+        self._spline_order = 3
+        self._spline_origin = (0.0, 0.0)
+        self._spline_oversampling = (1.0, 1.0)
+        self._spline_shape = (0, 0)
+
+        interp = getattr(model, "interpolator", None)
+        data = getattr(model, "data", None)
+        origin = getattr(model, "origin", None)
+        if (
+            data is not None
+            and origin is not None
+            and isinstance(interp, interpolate.RectBivariateSpline)
+            and np.ndim(data) == 2
+        ):
+            kx, ky = getattr(interp, "degrees", (3, 3))
+            if kx == ky and 1 <= kx <= 5 and np.all(np.isfinite(data)):
+                osx = float(oversamp[0]) if hasattr(oversamp, "__len__") else float(oversamp)
+                osy = float(oversamp[1]) if hasattr(oversamp, "__len__") else float(oversamp)
+                self._spline_order = int(kx)
+                self._spline_coeffs = spline_filter(
+                    np.asarray(data, dtype=np.float64),
+                    order=self._spline_order,
+                    mode="nearest",
+                )
+                self._spline_pad = (
+                    np.pad(self._spline_coeffs, 2, mode="edge")
+                    if self._spline_order == 3
+                    else None
+                )
+                self._spline_origin = (float(origin[0]), float(origin[1]))
+                self._spline_oversampling = (osx, osy)
+                self._spline_shape = (int(data.shape[0]), int(data.shape[1]))
+                self._has_fast_spline = True
+
     def evaluate_from_position(self, center, shape, corner=(0, 0)):
         """Evaluates ePSF over a 2D cutout grid given center=(row, col)."""
         row_c, col_c = center
@@ -482,3 +525,162 @@ class PhotutilsPSFAdapter:
     def evaluate_from_array(self, dcol, drow):
         """Evaluates ePSF for 1D or 2D coordinate offsets."""
         return self.epsf.evaluate(dcol, drow, flux=1.0, x_0=0.0, y_0=0.0)
+
+    def evaluate_batch(
+        self,
+        centers_row: np.ndarray,
+        centers_col: np.ndarray,
+        gx_flat: np.ndarray,
+        gy_flat: np.ndarray,
+        threshold: float = 1e-7,
+        return_grad: bool = False,
+    ) -> Union[np.ndarray, Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]]:
+        """
+        Evaluate the unit-flux ePSF across all sources simultaneously on a cutout pixel grid.
+
+        Uses prefiltered spline evaluation (no radius truncation beyond the model's full
+        data bounds and ``threshold`` clipping) and optionally computes exact analytical
+        spatial partial derivatives ``(dPSF/drow, dPSF/dcol)``.
+        """
+        centers_r = np.asarray(centers_row, dtype=np.float64)
+        centers_c = np.asarray(centers_col, dtype=np.float64)
+        dx_all = gx_flat[None, :] - centers_c[:, None]
+        dy_all = gy_flat[None, :] - centers_r[:, None]
+
+        nsrc, npix = dx_all.shape
+        vals = np.zeros((nsrc, npix), dtype=np.float64)
+        grad_r: Optional[np.ndarray] = None
+        grad_c: Optional[np.ndarray] = None
+
+        if self._has_fast_spline and self._spline_coeffs is not None:
+            ox, oy = self._spline_origin
+            osx, osy = self._spline_oversampling
+            ny_d, nx_d = self._spline_shape
+            xi = ox + dx_all * osx
+            yi = oy + dy_all * osy
+            inb = (
+                (xi >= 0.0)
+                & (xi <= float(nx_d - 1))
+                & (yi >= 0.0)
+                & (yi <= float(ny_d - 1))
+            )
+            if np.any(inb):
+                xi_inb = xi[inb]
+                yi_inb = yi[inb]
+                if return_grad and self._spline_order == 3 and self._spline_pad is not None:
+                    v_inb, gr_inb, gc_inb = self._eval_cubic_bspline_with_grad(
+                        xi_inb, yi_inb
+                    )
+                    vals[inb] = v_inb
+                    grad_r = np.zeros((nsrc, npix), dtype=np.float64)
+                    grad_c = np.zeros((nsrc, npix), dtype=np.float64)
+                    grad_r[inb] = gr_inb
+                    grad_c[inb] = gc_inb
+                else:
+                    vals[inb] = map_coordinates(
+                        self._spline_coeffs,
+                        [yi_inb, xi_inb],
+                        order=self._spline_order,
+                        mode="nearest",
+                        prefilter=False,
+                    )
+                    if return_grad:
+                        grad_r = np.zeros((nsrc, npix), dtype=np.float64)
+                        grad_c = np.zeros((nsrc, npix), dtype=np.float64)
+                        grad_c[inb] = (
+                            self.epsf.interpolator(xi_inb, yi_inb, dx=1, dy=0, grid=False)
+                            * osx
+                        )
+                        grad_r[inb] = (
+                            self.epsf.interpolator(xi_inb, yi_inb, dx=0, dy=1, grid=False)
+                            * osy
+                        )
+            elif return_grad:
+                grad_r = np.zeros((nsrc, npix), dtype=np.float64)
+                grad_c = np.zeros((nsrc, npix), dtype=np.float64)
+        else:
+            vals = np.nan_to_num(
+                np.asarray(
+                    self.epsf.evaluate(dx_all, dy_all, flux=1.0, x_0=0.0, y_0=0.0),
+                    dtype=np.float64,
+                ),
+                nan=0.0,
+            )
+
+        if threshold > 0 and vals.size > 0:
+            max_v = np.max(vals, axis=1, keepdims=True)
+            zero_mask = (max_v <= 0.0) | (vals < (threshold * max_v))
+            vals[zero_mask] = 0.0
+            if grad_r is not None and grad_c is not None:
+                grad_r[zero_mask] = 0.0
+                grad_c[zero_mask] = 0.0
+
+        if return_grad:
+            return vals, grad_r, grad_c
+        return vals
+
+    def _eval_cubic_bspline_with_grad(
+        self, xi: np.ndarray, yi: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Fused separable uniform cubic B-spline evaluator returning
+        ``(values, dval/drow, dval/dcol)`` in a single pass over padded spline
+        coefficients.
+        """
+        pad_c = self._spline_pad
+        ny_d, nx_d = self._spline_shape
+        osx, osy = self._spline_oversampling
+
+        ix = np.minimum(np.floor(xi).astype(np.intp), max(nx_d - 2, 0))
+        iy = np.minimum(np.floor(yi).astype(np.intp), max(ny_d - 2, 0))
+        tx = xi - ix
+        ty = yi - iy
+
+        omx = 1.0 - tx
+        omy = 1.0 - ty
+        wx0 = (1.0 / 6.0) * omx * omx * omx
+        wx1 = (2.0 / 3.0) - 0.5 * tx * tx * (2.0 - tx)
+        wx2 = (1.0 / 6.0) * (1.0 + 3.0 * tx * (1.0 + tx * omx))
+        wx3 = (1.0 / 6.0) * tx * tx * tx
+
+        wy0 = (1.0 / 6.0) * omy * omy * omy
+        wy1 = (2.0 / 3.0) - 0.5 * ty * ty * (2.0 - ty)
+        wy2 = (1.0 / 6.0) * (1.0 + 3.0 * ty * (1.0 + ty * omy))
+        wy3 = (1.0 / 6.0) * ty * ty * ty
+
+        dwx0 = -0.5 * omx * omx
+        dwx1 = tx * (1.5 * tx - 2.0)
+        dwx2 = 0.5 * (1.0 + tx * (2.0 - 3.0 * tx))
+        dwx3 = 0.5 * tx * tx
+
+        dwy0 = -0.5 * omy * omy
+        dwy1 = ty * (1.5 * ty - 2.0)
+        dwy2 = 0.5 * (1.0 + ty * (2.0 - 3.0 * ty))
+        dwy3 = 0.5 * ty * ty
+
+        ix0 = ix + 1
+        iy0 = iy + 1
+        ix1 = ix0 + 1
+        ix2 = ix0 + 2
+        ix3 = ix0 + 3
+
+        r0, r1, r2, r3 = iy0, iy0 + 1, iy0 + 2, iy0 + 3
+        c00, c01, c02, c03 = pad_c[r0, ix0], pad_c[r0, ix1], pad_c[r0, ix2], pad_c[r0, ix3]
+        c10, c11, c12, c13 = pad_c[r1, ix0], pad_c[r1, ix1], pad_c[r1, ix2], pad_c[r1, ix3]
+        c20, c21, c22, c23 = pad_c[r2, ix0], pad_c[r2, ix1], pad_c[r2, ix2], pad_c[r2, ix3]
+        c30, c31, c32, c33 = pad_c[r3, ix0], pad_c[r3, ix1], pad_c[r3, ix2], pad_c[r3, ix3]
+
+        vy0 = wx0 * c00 + wx1 * c01 + wx2 * c02 + wx3 * c03
+        vy1 = wx0 * c10 + wx1 * c11 + wx2 * c12 + wx3 * c13
+        vy2 = wx0 * c20 + wx1 * c21 + wx2 * c22 + wx3 * c23
+        vy3 = wx0 * c30 + wx1 * c31 + wx2 * c32 + wx3 * c33
+
+        dvy0 = dwx0 * c00 + dwx1 * c01 + dwx2 * c02 + dwx3 * c03
+        dvy1 = dwx0 * c10 + dwx1 * c11 + dwx2 * c12 + dwx3 * c13
+        dvy2 = dwx0 * c20 + dwx1 * c21 + dwx2 * c22 + dwx3 * c23
+        dvy3 = dwx0 * c30 + dwx1 * c31 + dwx2 * c32 + dwx3 * c33
+
+        val = wy0 * vy0 + wy1 * vy1 + wy2 * vy2 + wy3 * vy3
+        grad_c = (wy0 * dvy0 + wy1 * dvy1 + wy2 * dvy2 + wy3 * dvy3) * osx
+        grad_r = (dwy0 * vy0 + dwy1 * vy1 + dwy2 * vy2 + dwy3 * vy3) * osy
+        return val, grad_r, grad_c

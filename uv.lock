@@ -444,6 +444,20 @@ css = [
 ]
 
 [[package]]
+name = "blotblob"
+version = "0.0.0"
+source = { git = "https://github.com/robertfwilson/blot-blob.git#1b9c50a9bb8bad507d76ba46a9c564b51fec29a4" }
+dependencies = [
+    { name = "asdf" },
+    { name = "astropy" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "pandas" },
+    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
+
+[[package]]
 name = "boto3"
 version = "1.43.117"
 source = { registry = "https://pypi.org/simple" }
@@ -3974,6 +3988,7 @@ source = { editable = "." }
 dependencies = [
     { name = "asdf-astropy" },
     { name = "astropy" },
+    { name = "blotblob" },
     { name = "fitsio" },
     { name = "matplotlib" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -4006,6 +4021,7 @@ dev = [
 requires-dist = [
     { name = "asdf-astropy", specifier = ">=0.7" },
     { name = "astropy", specifier = ">5,<8" },
+    { name = "blotblob", git = "https://github.com/robertfwilson/blot-blob.git" },
     { name = "fitsio", specifier = ">=1.1.3" },
     { name = "matplotlib", specifier = ">=3.10.1,<4.0" },
     { name = "numpy", specifier = ">=1.26,<2.5" },

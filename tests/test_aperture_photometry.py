@@ -112,24 +112,17 @@ def test_make_snr_optimal_aperture():
 
 
 def test_default_circular_aperture(sample_extractor):
-    """Test default aperture_radius=3 in fit_prf_photometry."""
+    """Test default aperture_radius=3 in fit_prf_photometry (isophote disabled by default)."""
     sample_extractor.fit_prf_photometry(targets=[0], model_bkg=False, do_aperture=True)
 
     lc_dict = sample_extractor.lcs[0]
     # Check top-level keys
     assert "psf" in lc_dict
     assert "aperture_snr" in lc_dict
-    assert "aperture_iso" in lc_dict
+    assert "aperture_iso" not in lc_dict
     assert "aperture_opt" not in lc_dict
     assert "aperture_3pix" in lc_dict
     assert "aperture" not in lc_dict
-
-    # Verify aperture_iso is distinct from aperture_snr and uses prf_cut
-    assert lc_dict["aperture_iso"] is not lc_dict["aperture_snr"]
-    assert hasattr(sample_extractor, "prf_cut")
-    assert len(sample_extractor.prf_cut) == sample_extractor.nsources
-    # Check that aperture_iso mask encloses >= 90% of PRF flux
-    assert np.all(lc_dict["aperture_iso"]["flfrcsap"] >= 0.90)
 
     # Check fields in aperture_3pix
     circ_lc = lc_dict["aperture_3pix"]
@@ -164,6 +157,7 @@ def test_custom_list_aperture_radii(sample_extractor):
         targets=[0],
         model_bkg=False,
         do_aperture=True,
+        do_isophote=True,
         aperture_radius=[2, 3, 5, 2.5],
     )
 
@@ -171,6 +165,10 @@ def test_custom_list_aperture_radii(sample_extractor):
     assert "psf" in lc_dict
     assert "aperture_snr" in lc_dict
     assert "aperture_iso" in lc_dict
+    assert lc_dict["aperture_iso"] is not lc_dict["aperture_snr"]
+    assert hasattr(sample_extractor, "prf_cut")
+    assert len(sample_extractor.prf_cut) == sample_extractor.nsources
+    assert np.all(lc_dict["aperture_iso"]["flfrcsap"] >= 0.90)
     assert "aperture_opt" not in lc_dict
     assert "aperture_2pix" in lc_dict
     assert "aperture_3pix" in lc_dict
@@ -188,7 +186,7 @@ def test_custom_list_aperture_radii(sample_extractor):
 def test_do_aperture_photometry_standalone(sample_extractor):
     """Test do_aperture_photometry standalone method with custom radius."""
     sample_extractor.draw_scene(frame_index=0)
-    sample_extractor.do_aperture_photometry(targets=[0], aperture_radius=4)
+    sample_extractor.do_aperture_photometry(targets=[0], aperture_radius=4, do_isophote=True)
 
     lc_dict = sample_extractor.lcs[0]
     assert "aperture_snr" in lc_dict
@@ -209,6 +207,7 @@ def test_background_model_and_subtraction(sample_extractor):
         model_bkg=True,
         bkg_nknots=3,
         do_aperture=True,
+        do_isophote=True,
         aperture_radius=[2, 3, 5],
     )
 
@@ -359,7 +358,9 @@ def test_aperture_metrics_zero_flux_pixels():
 
 def test_corrected_aperture_flux(sample_extractor):
     """Test flux_corr and flux_err_corr keys and formula correctness."""
-    sample_extractor.fit_prf_photometry(targets=[0], model_bkg=False, do_aperture=True)
+    sample_extractor.fit_prf_photometry(
+        targets=[0], model_bkg=False, do_aperture=True, do_isophote=True
+    )
 
     for ap_key in ["aperture_snr", "aperture_iso", "aperture_3pix"]:
         ap_dict = sample_extractor.lcs[0][ap_key]
@@ -509,7 +510,7 @@ def test_stable_snr_optimal_aperture_pixel_count(sample_extractor):
 def test_aperture_flux_consistency_across_apertures(sample_extractor):
     """Test that corrected flux from isophote and snr-optimal apertures are consistent."""
     ext = sample_extractor
-    ext.fit_prf_photometry(targets=[0], model_bkg=False, do_aperture=True)
+    ext.fit_prf_photometry(targets=[0], model_bkg=False, do_aperture=True, do_isophote=True)
 
     snr_corr = np.nanmean(ext.lcs[0]["aperture_snr"]["flux_corr"])
     iso_corr = np.nanmean(ext.lcs[0]["aperture_iso"]["flux_corr"])

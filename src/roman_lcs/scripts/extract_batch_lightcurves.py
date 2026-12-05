@@ -36,11 +36,15 @@ from roman_epsf import load_epsf
 from roman_lcs import LCExtractor, PhotutilsPSFAdapter
 from roman_lcs.scripts.extract_lightcurve import (
     GWCSAdapter,
+    build_output_filename,
+    extract_exec_plan_from_asdf_names,
     find_catalog,
     find_epsf_path,
     find_l2_files,
+    format_coord_id,
     normalize_detector,
     plot_diagnostics,
+    resolve_catalog_target_id,
     resolve_pid_dir,
 )
 from roman_lcs.utils import convert_abmag_to_l2_flux
@@ -102,6 +106,12 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Whether to iteratively fit sub-pixel centroid offsets using scene gradients.",
+    )
+    parser.add_argument(
+        "--do-dia",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Whether to also run Difference Image Analysis (DIA) photometry via blotblob.",
     )
     parser.add_argument(
         "--catalog",
@@ -183,7 +193,7 @@ def load_targets_file(targets_path: str, max_targets: Optional[int] = None) -> p
             dec = float(parts[1])
             cutout_size = int(parts[2]) if len(parts) >= 3 else 25
             plot_flag = int(parts[3]) if len(parts) >= 4 else 0
-            target_id = parts[4] if len(parts) >= 5 else f"TARGET_{ra:.5f}_{dec:.5f}"
+            target_id = parts[4] if len(parts) >= 5 else format_coord_id(ra, dec)
             rows.append({
                 "ra": ra,
                 "dec": dec,
@@ -232,6 +242,7 @@ def _process_single_target_worker(bundle: Dict[str, Any]) -> Dict[str, Any]:
         mag_col = bundle["mag_col"]
         model_bkg = bundle["model_bkg"]
         fit_offsets = bundle["fit_offsets"]
+        do_dia = bundle.get("do_dia", False)
         aperture_radii = bundle["aperture_radii"]
         meta_base = bundle["meta_base"]
 
@@ -309,11 +320,12 @@ def _process_single_target_worker(bundle: Dict[str, Any]) -> Dict[str, Any]:
             ra_3d[t_idx], dec_3d[t_idx] = grid.ra.deg, grid.dec.deg
 
         adapted_wcss = [GWCSAdapter(g) for g in gwcs_list]
+        cat_target_id = resolve_catalog_target_id(cutout_sources, target_idx)
         metadata = dict(meta_base)
         metadata["CUTSIZE"] = cutout_size
-        metadata["RA_OBJ"] = ra
-        metadata["DEC_OBJ"] = dec
-        metadata["TARGETID"] = target_id
+        metadata["RA_OBJ"] = float(ra)
+        metadata["DEC_OBJ"] = float(dec)
+        metadata["TARGETID"] = cat_target_id if cat_target_id is not None else target_id
 
         # Initialize LCExtractor
         extractor = LCExtractor(
@@ -342,6 +354,7 @@ def _process_single_target_worker(bundle: Dict[str, Any]) -> Dict[str, Any]:
             fit_offsets=fit_offsets,
             do_aperture=True,
             aperture_radius=aperture_radii,
+            do_dia=do_dia,
         )
 
         # Save light curve FITS
@@ -362,6 +375,7 @@ def _process_single_target_worker(bundle: Dict[str, Any]) -> Dict[str, Any]:
                 target_idx=target_idx,
                 epsf_model=epsf_model,
                 output_png=figure_path,
+                dq_3d=cube[2] if cube.shape[0] > 2 else None,
             )
             target_logger.info("Diagnostic figure saved.")
 
@@ -407,6 +421,7 @@ def extract_batch_lightcurves(
     max_files: Optional[int] = None,
     max_targets: Optional[int] = None,
     overwrite: bool = False,
+    do_dia: bool = False,
 ) -> None:
     """Execute batch light curve extraction for a list of targets."""
     t0_batch = time.time()
@@ -414,10 +429,33 @@ def extract_batch_lightcurves(
     det_int, _ = normalize_detector(detector)
     pid_dir = resolve_pid_dir(pid, data_dir=data_dir)
 
-    # 1. Setup Output Directories
-    base_out = output_dir if output_dir else os.path.join(pid_dir, "lightcurves")
-    base_logs = log_dir if log_dir else os.path.join(base_out, "logs")
-    base_figs = figure_dir if figure_dir else os.path.join(pid_dir, "figures")
+    # 1. Setup Output Directories (canonical sca / batch hierarchy)
+    targets_base = os.path.splitext(os.path.basename(targets_file))[0]
+    import re
+    m = re.search(r"((?:near_border_)?batch)(\d+)", targets_base)
+    if m:
+        prefix = m.group(1)
+        batch_num = int(m.group(2))
+        batch_tag = f"{prefix}{batch_num:04d}"
+    else:
+        batch_tag = targets_base
+
+    sca_tag = f"sca{det_int:02d}"
+
+    if output_dir:
+        norm_out = os.path.normpath(output_dir)
+        base_name = os.path.basename(norm_out)
+        if base_name == "lightcurves":
+            base_out = os.path.join(output_dir, sca_tag, batch_tag)
+        elif base_name == sca_tag:
+            base_out = os.path.join(output_dir, batch_tag)
+        else:
+            base_out = output_dir
+    else:
+        base_out = os.path.join(pid_dir, "lightcurves", sca_tag, batch_tag)
+
+    base_logs = log_dir if log_dir else os.path.join(pid_dir, "logs", sca_tag, batch_tag)
+    base_figs = figure_dir if figure_dir else os.path.join(pid_dir, "figures", sca_tag, batch_tag)
     os.makedirs(base_out, exist_ok=True)
     os.makedirs(base_logs, exist_ok=True)
     os.makedirs(base_figs, exist_ok=True)
@@ -435,17 +473,19 @@ def extract_batch_lightcurves(
     skipped_count = 0
 
     for _, row in targets_df.iterrows():
-        tid = str(row["target_id"])
-        expected_fits = os.path.join(base_out, f"{tid}_lc.fits")
-        # Also check coordinate standard filename
-        alt_fits = os.path.join(
+        expected_fits = os.path.join(
             base_out,
-            f"roman_wfi_pid{pid}_wfi{det_int:02d}_{filter_upper}_ra{row['ra']:.5f}_dec{row['dec']:.5f}_lc.fits",
+            build_output_filename(
+                pid=pid,
+                detector=det_int,
+                filter_name=filter_upper,
+                ra=row["ra"],
+                dec=row["dec"],
+                source_id=row["target_id"],
+                file_type="lc",
+            ),
         )
-        if not overwrite and (
-            (os.path.isfile(expected_fits) and os.path.getsize(expected_fits) > 0)
-            or (os.path.isfile(alt_fits) and os.path.getsize(alt_fits) > 0)
-        ):
+        if not overwrite and os.path.isfile(expected_fits) and os.path.getsize(expected_fits) > 0:
             skipped_count += 1
         else:
             pending_targets.append(row.to_dict())
@@ -474,6 +514,7 @@ def extract_batch_lightcurves(
 
     if not l2_files:
         raise FileNotFoundError(f"No L2 images found for PID {pid}, SCA {det_int:02d}, filter {filter_upper}.")
+    exec_plan = extract_exec_plan_from_asdf_names(l2_files)
 
     # 5. Load Global ePSF Model Once
     if epsf is not None and os.path.isfile(epsf):
@@ -532,20 +573,63 @@ def extract_batch_lightcurves(
 
     # 8. Prepare Target Worker Bundles
     meta_base: Dict[str, Any] = {
-        "SCA": det_int,
-        "FILTER": filter_upper,
-        "DETECTOR": f"WFI{det_int:02d}",
         "MISSION": "Roman",
-        "PID": pid,
-        "PROGRAM": pid,
+        "TELESCOP": "Roman",
+        "INSTRUME": "WFI",
+        "PID": int(pid),
+        "PROGRAM": int(pid),
+        "SCA": det_int,
+        "DETECTOR": f"WFI{det_int:02d}",
+        "FILTER": filter_upper,
+        "CATFILE": os.path.basename(cat_path),
+        "CATPATH": os.path.abspath(cat_path),
+        "EPSFFILE": os.path.basename(epsf_path),
+        "EPSFPATH": os.path.abspath(epsf_path),
     }
+    if exec_plan is not None:
+        meta_base["EXECPLAN"] = exec_plan
 
     worker_bundles = []
     for idx, t_info in enumerate(pending_targets):
         tid = str(t_info["target_id"])
-        out_fits = os.path.join(base_out, f"{tid}_lc.fits")
-        out_log = os.path.join(base_logs, f"{tid}.log")
-        out_fig = os.path.join(base_figs, f"{tid}_diag.png")
+        t_ra = float(t_info["ra"])
+        t_dec = float(t_info["dec"])
+        out_fits = os.path.join(
+            base_out,
+            build_output_filename(
+                pid=pid,
+                detector=det_int,
+                filter_name=filter_upper,
+                ra=t_ra,
+                dec=t_dec,
+                source_id=tid,
+                file_type="lc",
+            ),
+        )
+        out_log = os.path.join(
+            base_logs,
+            build_output_filename(
+                pid=pid,
+                detector=det_int,
+                filter_name=filter_upper,
+                ra=t_ra,
+                dec=t_dec,
+                source_id=tid,
+                file_type="log",
+            ),
+        )
+        out_fig = os.path.join(
+            base_figs,
+            build_output_filename(
+                pid=pid,
+                detector=det_int,
+                filter_name=filter_upper,
+                ra=t_ra,
+                dec=t_dec,
+                source_id=tid,
+                file_type="fig",
+            ),
+        )
 
         meta_df_t = metadatas[idx].copy()
         # Convert mid_time to numerical JD / MJD
@@ -566,6 +650,7 @@ def extract_batch_lightcurves(
             "mag_col": mag_col,
             "model_bkg": model_bkg,
             "fit_offsets": fit_offsets,
+            "do_dia": do_dia,
             "aperture_radii": aperture_radii,
             "meta_base": meta_base,
             "output_fits_path": out_fits,
@@ -637,6 +722,7 @@ def main() -> None:
         max_files=args.max_files,
         max_targets=args.max_targets,
         overwrite=args.overwrite,
+        do_dia=args.do_dia,
     )
 
 
