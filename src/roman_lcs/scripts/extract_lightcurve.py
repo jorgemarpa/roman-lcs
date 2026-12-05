@@ -24,7 +24,7 @@ from matplotlib import colors as mcolors
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from roman_cuts.com import make_cutout, query_mast_files
-from roman_cuts.com.io import _open_asdf
+from roman_cuts.com.io import _get_default_mission, _open_asdf
 from roman_epsf import load_epsf
 
 from roman_lcs import LCExtractor, PhotutilsPSFAdapter
@@ -234,16 +234,23 @@ def resolve_pid_dir(pid: int, data_dir: Optional[str] = None) -> str:
     pid_5 = f"pid{pid_int:05d}"
     pid_short = f"pid{pid_int}"
 
-    candidates = []
     if data_dir:
         norm = os.path.normpath(os.path.expanduser(data_dir))
         base_low = os.path.basename(norm).lower()
         if base_low in (pid_5, pid_short):
-            candidates.append(norm)
-        else:
-            candidates.append(os.path.join(norm, pid_5))
-            candidates.append(os.path.join(norm, pid_short))
-            candidates.append(norm)
+            return norm
+        explicit_candidates = [
+            os.path.join(norm, pid_5),
+            os.path.join(norm, pid_short),
+        ]
+        for c in explicit_candidates:
+            if os.path.isdir(c):
+                return c
+        if any(os.path.isdir(os.path.join(norm, d)) for d in ("catalogs", "epsf", "l2", "lightcurves")):
+            return norm
+        return explicit_candidates[0]
+
+    candidates = []
 
     for env_var in ["ROMAN_DATA", "ROMAN_DATA_DIR"]:
         if os.environ.get(env_var):
@@ -280,51 +287,59 @@ def find_l2_files(
     filter_name: str,
     data_dir: Optional[str] = None,
     max_files: Optional[int] = None,
+    force_mast: bool = False,
+    mission: Optional[Any] = None,
 ) -> List[str]:
     """Find local L2 calibrated ASDF images matching observation parameters or query MAST."""
     filter_clean = filter_name.strip().lower()
     candidates = []
 
     pid_dir = resolve_pid_dir(pid, data_dir=data_dir)
-    search_dirs = [
-        os.path.join(pid_dir, "l2"),
-        pid_dir,
-    ]
-    if data_dir and os.path.isdir(data_dir) and data_dir not in search_dirs:
-        search_dirs.append(data_dir)
+    if not force_mast:
+        search_dirs = [
+            os.path.join(pid_dir, "l2"),
+            pid_dir,
+        ]
+        if data_dir and os.path.isdir(data_dir) and data_dir not in search_dirs:
+            search_dirs.append(data_dir)
 
-    patterns = [
-        f"r{pid:05}*_wfi{detector_int:02d}_{filter_clean}_cal.asdf",
-        f"r{pid:05}*_sca{detector_int:02d}_{filter_clean}_cal.asdf",
-        f"r{pid}*_wfi{detector_int:02d}_{filter_clean}_cal.asdf",
-        f"r{pid}*_sca{detector_int:02d}_{filter_clean}_cal.asdf",
-        f"*_wfi{detector_int:02d}_{filter_clean}_cal.asdf",
-        f"*_sca{detector_int:02d}_{filter_clean}_cal.asdf",
-    ]
+        patterns = [
+            f"r{pid:05}*_wfi{detector_int:02d}_{filter_clean}_cal.asdf",
+            f"r{pid:05}*_sca{detector_int:02d}_{filter_clean}_cal.asdf",
+            f"r{pid}*_wfi{detector_int:02d}_{filter_clean}_cal.asdf",
+            f"r{pid}*_sca{detector_int:02d}_{filter_clean}_cal.asdf",
+            f"*_wfi{detector_int:02d}_{filter_clean}_cal.asdf",
+            f"*_sca{detector_int:02d}_{filter_clean}_cal.asdf",
+        ]
 
-    for root in search_dirs:
-        if root and os.path.isdir(root):
-            for pat in patterns:
-                matches = glob.glob(os.path.join(root, pat))
-                if matches:
-                    candidates.extend(matches)
-                matches_rec = glob.glob(os.path.join(root, "**", pat), recursive=True)
-                if matches_rec:
-                    candidates.extend(matches_rec)
+        for root in search_dirs:
+            if root and os.path.isdir(root):
+                for pat in patterns:
+                    matches = glob.glob(os.path.join(root, pat))
+                    if matches:
+                        candidates.extend(matches)
+                    matches_rec = glob.glob(os.path.join(root, "**", pat), recursive=True)
+                    if matches_rec:
+                        candidates.extend(matches_rec)
 
-    candidates = sorted(list(set(candidates)))
+        candidates = sorted(list(set(candidates)))
 
     if not candidates:
-        log.info(f"No local L2 files found for PID {pid}, SCA {detector_int:02d}, filter {filter_name}. Querying MAST...")
-        products_l2, _ = query_mast_files(
+        if force_mast:
+            log.info(f"Querying MAST for L2 files (PID {pid}, SCA {detector_int:02d}, filter {filter_name})...")
+        else:
+            log.info(f"No local L2 files found for PID {pid}, SCA {detector_int:02d}, filter {filter_name}. Querying MAST...")
+        query_res = query_mast_files(
             program_id=pid,
             detector=detector_int,
             filter_name=filter_name.upper(),
             file_type="l2",
             execution_plan=1,
+            mission=mission,
         )
-        if len(products_l2) > 0:
-            candidates = products_l2["filename"].tolist()
+        products_l2 = query_res[0] if isinstance(query_res, tuple) else query_res
+        if products_l2 is not None and len(products_l2) > 0:
+            candidates = [str(f) for f in products_l2["filename"].tolist()]
 
     if not candidates:
         raise FileNotFoundError(
@@ -937,9 +952,11 @@ def extract_lightcurve(
         )
 
     # 2. Extract photometric calibration metadata and execution plan from L2 exposures
+    is_remote_mast = bool(l2_files) and not os.path.isfile(l2_files[0]) and not str(l2_files[0]).startswith("s3://")
+    mission_obj = _get_default_mission() if is_remote_mast else None
     exec_plan = extract_exec_plan_from_asdf_names(l2_files)
     log.info(f"Reading photometric metadata from {os.path.basename(l2_files[0])}...")
-    with _open_asdf(l2_files[0]) as af:
+    with _open_asdf(l2_files[0], mission=mission_obj) as af:
         phot_dict = af["roman"]["meta"]["photometry"].copy()
 
     # 3. Load standardized catalog and ensure filter flux column exists
@@ -963,6 +980,7 @@ def extract_lightcurve(
         ra=ra,
         dec=dec,
         size=(cutout_size, cutout_size),
+        mission=mission_obj,
         lite=False,
         n_workers=n_workers,
     )

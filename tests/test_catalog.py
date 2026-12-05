@@ -293,3 +293,81 @@ def test_lcextractor_handles_missing_ab_mag_column():
     assert ax is not None
     import matplotlib.pyplot as plt
     plt.close("all")
+
+
+def test_batch_smdc_flags_and_remote_mast_l2_wiring(tmp_path):
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+    from roman_lcs.scripts import extract_batch_lightcurves as ebl
+
+    args = ebl.parse_args(
+        [
+            "-f", "batch0001.txt",
+            "--pid", "1055",
+            "--filter", "F146",
+            "--detector", "2",
+            "--smdc",
+            "--mast-l2",
+            "--output-data-dir", str(tmp_path / "out_root"),
+            "--env-file", "romcom_config.env",
+        ]
+    )
+    assert args.smdc is True
+    assert args.mast_l2 is True
+    assert args.output_data_dir == str(tmp_path / "out_root")
+    assert args.env_file == "romcom_config.env"
+
+    in_dir = tmp_path / "in_root"
+    epsf_dir = in_dir / "pid01055" / "epsf"
+    cat_dir = in_dir / "pid01055" / "catalogs"
+    epsf_dir.mkdir(parents=True)
+    cat_dir.mkdir(parents=True)
+    epsf_file = epsf_dir / "roman_epsf_pid1055_wfi02_f146_global.fits"
+    epsf_file.write_bytes(b"stub")
+    cat_file = cat_dir / "01055_sca02_clean_export.csv"
+    pd.DataFrame(
+        {
+            "roman_source_id": ["ROMAN J164106.15+362739.4"],
+            "ra": [250.2756319],
+            "dec": [36.4609558],
+            "f146_mag": [18.5],
+        }
+    ).to_csv(cat_file, index=False)
+
+    targets_file = tmp_path / "targets_pid01055_sca02_batch0001.txt"
+    targets_file.write_text("250.2756319 36.4609558 25 0 ROMAN_J164106.15+362739.4\n")
+    env_file = tmp_path / "romcom_config.env"
+    env_file.write_text("MAST_API_TOKEN=test_tok_123\n")
+
+    out_root = tmp_path / "out_root"
+    mock_mission = MagicMock(name="mock_mission")
+
+    @contextmanager
+    def _fake_open_asdf(path, mission=None):
+        assert mission is mock_mission
+        yield {"roman": {"meta": {"photometry": {"conversion_megajanskys": 0.21, "pixel_area": 2.72e-13}}}}
+
+    with (
+        patch.object(ebl, "find_l2_files", return_value=["r0105501001001004001_0001_wfi02_f146_cal.asdf"]) as mock_l2,
+        patch.object(ebl, "_get_default_mission", return_value=mock_mission),
+        patch.object(ebl, "load_epsf", return_value=(MagicMock(), None)),
+        patch.object(ebl, "_open_asdf", side_effect=_fake_open_asdf),
+        patch.object(ebl, "make_cutout", side_effect=RuntimeError("STOP_AT_CUTOUT")) as mock_mc,
+    ):
+        with pytest.raises(RuntimeError, match="STOP_AT_CUTOUT"):
+            ebl.extract_batch_lightcurves(
+                targets_file=str(targets_file),
+                pid=1055,
+                filter_name="F146",
+                detector=2,
+                data_dir=str(in_dir),
+                output_data_dir=str(out_root),
+                mast_l2=True,
+                env_file=str(env_file),
+            )
+
+    assert mock_l2.call_args.kwargs["force_mast"] is True
+    assert mock_mc.call_args.kwargs["mission"] is mock_mission
+    assert (out_root / "pid01055" / "lightcurves" / "sca02" / "batch0001").is_dir()
+    assert (out_root / "pid01055" / "logs" / "sca02" / "batch0001").is_dir()
+    assert (out_root / "pid01055" / "figures" / "sca02" / "batch0001").is_dir()

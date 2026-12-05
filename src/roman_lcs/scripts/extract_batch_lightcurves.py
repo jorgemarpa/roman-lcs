@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 from astropy.coordinates import SkyCoord
 from roman_cuts.com import make_cutout
-from roman_cuts.com.io import _open_asdf
+from roman_cuts.com.io import _get_default_mission, _open_asdf
 from roman_epsf import load_epsf
 
 from roman_lcs import LCExtractor, PhotutilsPSFAdapter
@@ -133,14 +133,20 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
         "--data-dir",
         type=str,
         default=None,
-        help="Project data directory (default: ROMAN_DATA_DIR env or /Users/jimartin/Work/ROMAN/data/romcom).",
+        help="Input data directory containing catalogs, epsf, and optional L2 files.",
+    )
+    parser.add_argument(
+        "--output-data-dir",
+        type=str,
+        default=None,
+        help="Base output directory for pid<PID>/{lightcurves,logs,figures} hierarchy (defaults to --data-dir).",
     )
     parser.add_argument(
         "-o",
         "--output-dir",
         type=str,
         default=None,
-        help="Target folder where light curves will be saved.",
+        help="Explicit target folder where light curve FITS files will be saved.",
     )
     parser.add_argument(
         "--log-dir",
@@ -153,6 +159,24 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
         type=str,
         default=None,
         help="Output directory for diagnostic plots.",
+    )
+    parser.add_argument(
+        "--mast-l2",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Query MAST directly for L2 exposures instead of searching --data-dir locally.",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=str,
+        default=None,
+        help="Path to env/config file setting MAST_API_TOKEN (e.g. /home/jimartin/trexs/env_config/romcom_config.env).",
+    )
+    parser.add_argument(
+        "--smdc",
+        action="store_true",
+        default=False,
+        help="Use SMDC compute-node defaults (ROMAN_ENV=smdc, inputs under /home/jimartin/romcom, outputs under /data/jimartin/romcom).",
     )
     parser.add_argument(
         "--max-files",
@@ -399,6 +423,51 @@ def _process_single_target_worker(bundle: Dict[str, Any]) -> Dict[str, Any]:
         }
 
 
+def _load_env_file(env_file: Optional[str]) -> None:
+    """Populate environment variables (e.g. MAST_API_TOKEN) from a config/token file."""
+    if not env_file:
+        return
+    path = os.path.abspath(os.path.expanduser(env_file))
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Environment/token file not found: {path}")
+    loaded = False
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(path, override=True)
+        loaded = True
+    except Exception:
+        pass
+    if not loaded or not os.environ.get("MAST_API_TOKEN"):
+        with open(path, "r") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                if s.startswith("export "):
+                    s = s[len("export "):].strip()
+                if "=" in s:
+                    k, v = s.split("=", 1)
+                    os.environ[k.strip()] = v.strip().strip("\"'")
+                elif not os.environ.get("MAST_API_TOKEN"):
+                    os.environ["MAST_API_TOKEN"] = s
+    log.info(f"Loaded environment configuration from {path}")
+
+
+def _resolve_output_pid_dir(pid: int, output_data_dir: str) -> str:
+    """Resolve explicit output PID directory without falling back to unrelated local dirs."""
+    pid_int = int(pid)
+    pid_5 = f"pid{pid_int:05d}"
+    pid_short = f"pid{pid_int}"
+    norm = os.path.normpath(os.path.expanduser(output_data_dir))
+    base_low = os.path.basename(norm).lower()
+    if base_low in (pid_5, pid_short):
+        return norm
+    if os.path.isdir(os.path.join(norm, pid_short)) and not os.path.isdir(os.path.join(norm, pid_5)):
+        return os.path.join(norm, pid_short)
+    return os.path.join(norm, pid_5)
+
+
 def extract_batch_lightcurves(
     targets_file: str,
     pid: int,
@@ -416,16 +485,34 @@ def extract_batch_lightcurves(
     log_dir: Optional[str] = None,
     figure_dir: Optional[str] = None,
     data_dir: Optional[str] = None,
+    output_data_dir: Optional[str] = None,
     max_files: Optional[int] = None,
     max_targets: Optional[int] = None,
     overwrite: bool = False,
     do_dia: bool = False,
+    mast_l2: bool = False,
+    env_file: Optional[str] = None,
+    smdc: bool = False,
 ) -> None:
     """Execute batch light curve extraction for a list of targets."""
     t0_batch = time.time()
     filter_upper = filter_name.strip().upper()
     det_int, _ = normalize_detector(detector)
+
+    if smdc:
+        os.environ["ROMAN_ENV"] = "smdc"
+        if data_dir is None:
+            data_dir = "/home/jimartin/romcom"
+        if output_data_dir is None:
+            output_data_dir = "/data/jimartin/romcom"
+        if env_file is None and os.path.isfile("/home/jimartin/trexs/env_config/romcom_config.env"):
+            env_file = "/home/jimartin/trexs/env_config/romcom_config.env"
+
+    if env_file is not None:
+        _load_env_file(env_file)
+
     pid_dir = resolve_pid_dir(pid, data_dir=data_dir)
+    out_pid_dir = _resolve_output_pid_dir(pid, output_data_dir) if output_data_dir else pid_dir
 
     # 1. Setup Output Directories (canonical sca / batch hierarchy)
     targets_base = os.path.splitext(os.path.basename(targets_file))[0]
@@ -450,10 +537,10 @@ def extract_batch_lightcurves(
         else:
             base_out = output_dir
     else:
-        base_out = os.path.join(pid_dir, "lightcurves", sca_tag, batch_tag)
+        base_out = os.path.join(out_pid_dir, "lightcurves", sca_tag, batch_tag)
 
-    base_logs = log_dir if log_dir else os.path.join(pid_dir, "logs", sca_tag, batch_tag)
-    base_figs = figure_dir if figure_dir else os.path.join(pid_dir, "figures", sca_tag, batch_tag)
+    base_logs = log_dir if log_dir else os.path.join(out_pid_dir, "logs", sca_tag, batch_tag)
+    base_figs = figure_dir if figure_dir else os.path.join(out_pid_dir, "figures", sca_tag, batch_tag)
     os.makedirs(base_out, exist_ok=True)
     os.makedirs(base_logs, exist_ok=True)
     os.makedirs(base_figs, exist_ok=True)
@@ -496,7 +583,8 @@ def extract_batch_lightcurves(
         log.info("All targets have already been extracted. Nothing to do.")
         return
 
-    # 4. Resolve L2 ASDF Exposures
+    # 4. Resolve L2 ASDF Exposures (local, image list, or MAST query)
+    mission_obj = None
     if image_list is not None and os.path.isfile(image_list):
         with open(image_list, "r") as f:
             l2_files = [line.strip() for line in f if line.strip() and not line.startswith("#")]
@@ -508,10 +596,16 @@ def extract_batch_lightcurves(
             filter_name=filter_upper,
             data_dir=data_dir,
             max_files=max_files,
+            force_mast=mast_l2,
         )
 
     if not l2_files:
         raise FileNotFoundError(f"No L2 images found for PID {pid}, SCA {det_int:02d}, filter {filter_upper}.")
+
+    is_remote_mast = not os.path.isfile(l2_files[0]) and not str(l2_files[0]).startswith("s3://")
+    if is_remote_mast:
+        mission_obj = _get_default_mission()
+
     exec_plan = extract_exec_plan_from_asdf_names(l2_files)
 
     # 5. Load Global ePSF Model Once
@@ -528,7 +622,7 @@ def extract_batch_lightcurves(
     epsf_model, _ = load_epsf(epsf_path)
 
     # 6. Read reference photometric zero point & load standardized source catalog once
-    with _open_asdf(l2_files[0]) as af:
+    with _open_asdf(l2_files[0], mission=mission_obj) as af:
         phot_dict = dict(af["roman"]["meta"].get("photometry", {}))
 
     cat_df = load_catalog(
@@ -539,6 +633,7 @@ def extract_batch_lightcurves(
         data_dir=data_dir,
         l2_files=l2_files,
         phot_meta=phot_dict,
+        mission=mission_obj,
     )
     cat_path = str(cat_df.attrs.get("catalog_path", catalog or ""))
     log.info(f"Loaded standardized source catalog with {len(cat_df):,} sources from {cat_path}")
@@ -562,6 +657,7 @@ def extract_batch_lightcurves(
         ra=target_ras,
         dec=target_decs,
         size=target_sizes,
+        mission=mission_obj,
         lite=False,
         n_workers=n_cutout_workers,
     )
@@ -715,10 +811,14 @@ def main() -> None:
         log_dir=args.log_dir,
         figure_dir=args.figure_dir,
         data_dir=args.data_dir,
+        output_data_dir=args.output_data_dir,
         max_files=args.max_files,
         max_targets=args.max_targets,
         overwrite=args.overwrite,
         do_dia=args.do_dia,
+        mast_l2=args.mast_l2,
+        env_file=args.env_file,
+        smdc=args.smdc,
     )
 
 
