@@ -130,6 +130,7 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
         help="Target folder where output light curves and figures will be saved.",
     )
     parser.add_argument("--max-files", type=int, default=None, help="Maximum number of exposures to process (useful for tests).")
+    parser.add_argument("--execution-plan", type=int, default=1, help="Roman execution plan number (default: 1).")
     parser.add_argument("--n-workers", type=int, default=8, help="Number of worker processes for cutout extraction.")
     parser.add_argument("--plot", action="store_true", help="Generate and save diagnostic multi-panel figure.")
 
@@ -289,6 +290,7 @@ def find_l2_files(
     max_files: Optional[int] = None,
     force_mast: bool = False,
     mission: Optional[Any] = None,
+    execution_plan: int = 1,
 ) -> List[str]:
     """Find local L2 calibrated ASDF images matching observation parameters or query MAST."""
     filter_clean = filter_name.strip().lower()
@@ -303,7 +305,16 @@ def find_l2_files(
         if data_dir and os.path.isdir(data_dir) and data_dir not in search_dirs:
             search_dirs.append(data_dir)
 
-        patterns = [
+        ep_tag = f"{int(execution_plan):02d}" if execution_plan is not None else ""
+        patterns = []
+        if ep_tag:
+            patterns.extend([
+                f"r{pid:05}{ep_tag}*_wfi{detector_int:02d}_{filter_clean}_cal.asdf",
+                f"r{pid:05}{ep_tag}*_sca{detector_int:02d}_{filter_clean}_cal.asdf",
+                f"r{pid}{ep_tag}*_wfi{detector_int:02d}_{filter_clean}_cal.asdf",
+                f"r{pid}{ep_tag}*_sca{detector_int:02d}_{filter_clean}_cal.asdf",
+            ])
+        fallback_patterns = [
             f"r{pid:05}*_wfi{detector_int:02d}_{filter_clean}_cal.asdf",
             f"r{pid:05}*_sca{detector_int:02d}_{filter_clean}_cal.asdf",
             f"r{pid}*_wfi{detector_int:02d}_{filter_clean}_cal.asdf",
@@ -312,29 +323,48 @@ def find_l2_files(
             f"*_sca{detector_int:02d}_{filter_clean}_cal.asdf",
         ]
 
-        for root in search_dirs:
-            if root and os.path.isdir(root):
-                for pat in patterns:
-                    matches = glob.glob(os.path.join(root, pat))
-                    if matches:
-                        candidates.extend(matches)
-                    matches_rec = glob.glob(os.path.join(root, "**", pat), recursive=True)
-                    if matches_rec:
-                        candidates.extend(matches_rec)
+        for pat_group in ([patterns, fallback_patterns] if patterns else [fallback_patterns]):
+            for root in search_dirs:
+                if root and os.path.isdir(root):
+                    for pat in pat_group:
+                        matches = glob.glob(os.path.join(root, pat))
+                        if matches:
+                            candidates.extend(matches)
+                        matches_rec = glob.glob(os.path.join(root, "**", pat), recursive=True)
+                        if matches_rec:
+                            candidates.extend(matches_rec)
+            if candidates:
+                break
+
+        if execution_plan is not None and candidates:
+            # Exclude local exposures belonging to a different Roman execution plan
+            ep_re = re.compile(rf"^r0*{int(pid):d}(\d{{2}})\d+")
+            filtered = []
+            for path in candidates:
+                m = ep_re.match(os.path.basename(path))
+                if m is None or int(m.group(1)) == int(execution_plan):
+                    filtered.append(path)
+            candidates = filtered
 
         candidates = sorted(list(set(candidates)))
 
     if not candidates:
         if force_mast:
-            log.info(f"Querying MAST for L2 files (PID {pid}, SCA {detector_int:02d}, filter {filter_name})...")
+            log.info(
+                f"Querying MAST for L2 files (PID {pid}, plan {execution_plan}, "
+                f"SCA {detector_int:02d}, filter {filter_name})..."
+            )
         else:
-            log.info(f"No local L2 files found for PID {pid}, SCA {detector_int:02d}, filter {filter_name}. Querying MAST...")
+            log.info(
+                f"No local L2 files found for PID {pid}, plan {execution_plan}, "
+                f"SCA {detector_int:02d}, filter {filter_name}. Querying MAST..."
+            )
         query_res = query_mast_files(
             program_id=pid,
             detector=detector_int,
             filter_name=filter_name.upper(),
             file_type="l2",
-            execution_plan=1,
+            execution_plan=execution_plan,
             mission=mission,
         )
         products_l2 = query_res[0] if isinstance(query_res, tuple) else query_res
@@ -909,6 +939,7 @@ def extract_lightcurve(
     plot: bool = False,
     to_s3: bool = False,
     do_dia: bool = False,
+    execution_plan: int = 1,
     **kwargs: Any,
 ) -> str:
     """
@@ -917,6 +948,8 @@ def extract_lightcurve(
     det_int, det_str = normalize_detector(detector)
     filter_upper = filter_name.strip().upper()
     filter_lower = filter_name.strip().lower()
+    data_dir = kwargs.pop("data_dir", None)
+    pid_dir = resolve_pid_dir(pid, data_dir=data_dir)
 
     if isinstance(aperture_radii, (int, float)):
         aperture_radii = [float(aperture_radii)]
@@ -949,6 +982,7 @@ def extract_lightcurve(
             detector_int=det_int,
             filter_name=filter_upper,
             max_files=max_files,
+            execution_plan=execution_plan,
         )
 
     # 2. Extract photometric calibration metadata and execution plan from L2 exposures
@@ -1126,6 +1160,8 @@ def extract_lightcurve(
         do_dia=do_dia,
     )
 
+    pid_dir = resolve_pid_dir(pid, data_dir=data_dir)
+
     # 10. Save light curve to FITS file using LCExtractor.to_fits
     sca_tag = f"sca{det_int:02d}"
     if output_dir is not None:
@@ -1206,6 +1242,7 @@ def main() -> None:
             n_workers=args.n_workers,
             plot=args.plot,
             do_dia=args.do_dia,
+            execution_plan=args.execution_plan,
         )
     except Exception as e:
         log.error(f"Extraction failed: {e}", exc_info=True)

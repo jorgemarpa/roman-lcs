@@ -179,6 +179,12 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
         help="Use SMDC compute-node defaults (ROMAN_ENV=smdc, inputs under /home/jimartin/romcom, outputs under /data/jimartin/romcom).",
     )
     parser.add_argument(
+        "--execution-plan",
+        type=int,
+        default=1,
+        help="Roman execution plan number used when querying/filtering L2 exposures (default: 1).",
+    )
+    parser.add_argument(
         "--max-files",
         type=int,
         default=None,
@@ -493,6 +499,7 @@ def extract_batch_lightcurves(
     mast_l2: bool = False,
     env_file: Optional[str] = None,
     smdc: bool = False,
+    execution_plan: int = 1,
 ) -> None:
     """Execute batch light curve extraction for a list of targets."""
     t0_batch = time.time()
@@ -597,6 +604,7 @@ def extract_batch_lightcurves(
             data_dir=data_dir,
             max_files=max_files,
             force_mast=mast_l2,
+            execution_plan=execution_plan,
         )
 
     if not l2_files:
@@ -819,6 +827,7 @@ def main() -> None:
         mast_l2=args.mast_l2,
         env_file=args.env_file,
         smdc=args.smdc,
+        execution_plan=args.execution_plan,
     )
 
 

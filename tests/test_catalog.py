@@ -1,5 +1,6 @@
 """Tests for the modular roman_lcs.catalog discovery, loading, and normalization layer."""
 
+from pathlib import Path
 from unittest.mock import patch
 
 import astropy.table
@@ -371,3 +372,151 @@ def test_batch_smdc_flags_and_remote_mast_l2_wiring(tmp_path):
     assert (out_root / "pid01055" / "lightcurves" / "sca02" / "batch0001").is_dir()
     assert (out_root / "pid01055" / "logs" / "sca02" / "batch0001").is_dir()
     assert (out_root / "pid01055" / "figures" / "sca02" / "batch0001").is_dir()
+
+
+def test_run_batch_local_s3_packaging_and_cleanup(tmp_path: Path):
+    import subprocess
+    import tarfile
+
+    script_path = Path(__file__).resolve().parents[2] / "pipeline" / "run_batch_local.sh"
+    assert script_path.is_file()
+
+    targets_file = tmp_path / "targets_pid01055_sca02_batch0001.txt"
+    targets_file.write_text("# ra dec cutout_size plot_flag target_id\n250.3 36.5 25 1 J1\n")
+
+    out_base = tmp_path / "out_data"
+    s3_base = tmp_path / "s3_mount" / "jimartin"
+    lc_dir = out_base / "pid01055" / "lightcurves" / "sca02" / "batch0001"
+    fig_dir = out_base / "pid01055" / "figures" / "sca02" / "batch0001"
+    log_dir = out_base / "pid01055" / "logs" / "sca02" / "batch0001"
+    for d in (lc_dir, fig_dir, log_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    lc_file = lc_dir / "trexs_roman_wfi_pid1055_wfi02_F146_J1_lc.fits"
+    fig_file = fig_dir / "trexs_roman_wfi_pid1055_wfi02_F146_J1_fig.png"
+    log_file = log_dir / "trexs_roman_wfi_pid1055_wfi02_F146_J1_log.log"
+    txt_file = log_dir / "summary_notes.txt"
+    lc_file.write_bytes(b"FITS_DATA_BYTES")
+    fig_file.write_bytes(b"PNG_DATA_BYTES")
+    log_file.write_text("Extraction completed.\n")
+    txt_file.write_text("Extra log text.\n")
+
+    res = subprocess.run(
+        [
+            "bash",
+            str(script_path),
+            "--smdc",
+            "--push-only",
+            "-f",
+            str(targets_file),
+            "-p",
+            "1055",
+            "-d",
+            "2",
+            "-b",
+            "F146",
+            "--output-base-dir",
+            str(out_base),
+            "--s3-dest-dir",
+            str(s3_base),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    s3_sca_dir = s3_base / "pid01055" / "sca02"
+    tar_names = {
+        "lightcurves": ("pid01055_sca02_f146_batch0001_lightcurves.tar.gz", ["batch0001/trexs_roman_wfi_pid1055_wfi02_F146_J1_lc.fits"]),
+        "figures": ("pid01055_sca02_f146_batch0001_figures.tar.gz", ["batch0001/trexs_roman_wfi_pid1055_wfi02_F146_J1_fig.png"]),
+        "logs": (
+            "pid01055_sca02_f146_batch0001_logs.tar.gz",
+            ["batch0001/trexs_roman_wfi_pid1055_wfi02_F146_J1_log.log", "batch0001/summary_notes.txt"],
+        ),
+    }
+
+    for _, (tar_name, expected_members) in tar_names.items():
+        tar_path = s3_sca_dir / tar_name
+        assert tar_path.is_file(), f"Missing S3 tarball: {tar_path}"
+        with tarfile.open(tar_path, "r:gz") as tf:
+            names = tf.getnames()
+            for member in expected_members:
+                assert member in names
+        # Staging tarball removed after verified push
+        assert not (out_base / "pid01055" / "archives" / "sca02" / tar_name).exists()
+
+    # Individual FITS, PNG, and log/txt files removed after verified archival
+    assert not lc_file.exists()
+    assert not fig_file.exists()
+    assert not log_file.exists()
+    assert not txt_file.exists()
+    # Batch target list itself untouched
+    assert targets_file.is_file()
+
+    # Guard against writing to unmounted /mnt/<nonexistent>
+    lc_file.write_bytes(b"RETRY")
+    bad_res = subprocess.run(
+        [
+            "bash",
+            str(script_path),
+            "--smdc",
+            "--push-only",
+            "-f",
+            str(targets_file),
+            "--output-base-dir",
+            str(out_base),
+            "--s3-dest-dir",
+            "/mnt/unmounted_smdc_test_bucket/rrn-ops/jimartin",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_res.returncode != 0
+    assert lc_file.is_file()  # Source file must remain intact if push fails
+
+
+def test_execution_plan_propagation(tmp_path: Path):
+    import pandas as pd
+    from roman_lcs.scripts import extract_batch_lightcurves as ebl
+    from roman_lcs.scripts import extract_lightcurve as el
+
+    # 1. Local filtering respects execution_plan
+    l2_dir = tmp_path / "pid01055" / "l2"
+    l2_dir.mkdir(parents=True)
+    f_plan1 = l2_dir / "r0105501001001004001_0001_wfi02_f146_cal.asdf"
+    f_plan2 = l2_dir / "r0105502001001004001_0001_wfi02_f146_cal.asdf"
+    f_plan1.write_text("1")
+    f_plan2.write_text("2")
+
+    assert el.find_l2_files(1055, 2, "F146", data_dir=str(tmp_path)) == [str(f_plan1)]
+    assert el.find_l2_files(1055, 2, "F146", data_dir=str(tmp_path), execution_plan=2) == [str(f_plan2)]
+
+    # 2. MAST query receives explicit execution_plan (default 1 and custom)
+    mock_df = pd.DataFrame({"filename": ["r0105503001001004001_0001_wfi02_f146_cal.asdf"]})
+    with patch.object(el, "query_mast_files", return_value=mock_df) as mock_qm:
+        res = el.find_l2_files(1055, 2, "F146", data_dir=str(tmp_path), force_mast=True, execution_plan=3)
+    assert res == ["r0105503001001004001_0001_wfi02_f146_cal.asdf"]
+    assert mock_qm.call_args.kwargs["execution_plan"] == 3
+
+    # 3. CLI parsers default to 1 and accept --execution-plan
+    assert el.parse_args(["--ra", "1", "--dec", "2", "--pid", "1055", "--filter", "F146", "--detector", "2"]).execution_plan == 1
+    assert el.parse_args(["--ra", "1", "--dec", "2", "--pid", "1055", "--filter", "F146", "--detector", "2", "--execution-plan", "5"]).execution_plan == 5
+    assert ebl.parse_args(["-f", "t.txt", "--pid", "1055", "--filter", "F146", "--detector", "2"]).execution_plan == 1
+    assert ebl.parse_args(["-f", "t.txt", "--pid", "1055", "--filter", "F146", "--detector", "2", "--execution-plan", "4"]).execution_plan == 4
+
+    # 4. Batch extraction forwards execution_plan to find_l2_files
+    targets_file = tmp_path / "targets_pid01055_sca02_batch0001.txt"
+    targets_file.write_text("# ra dec cutout_size plot_flag target_id\n250.3 36.5 25 0 J1\n")
+    with patch.object(ebl, "find_l2_files", side_effect=RuntimeError("STOP_EP")) as mock_l2:
+        with pytest.raises(RuntimeError, match="STOP_EP"):
+            ebl.extract_batch_lightcurves(
+                targets_file=str(targets_file),
+                pid=1055,
+                filter_name="F146",
+                detector=2,
+                data_dir=str(tmp_path),
+                execution_plan=7,
+            )
+    assert mock_l2.call_args.kwargs["execution_plan"] == 7

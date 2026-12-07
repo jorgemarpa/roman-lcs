@@ -334,3 +334,75 @@ def test_summary_script_adopts_trexs_source_id_naming_only(tmp_path):
     assert list(summary_df["exec_plan"]) == [1]
     assert list(summary_df["sca"]) == [2]
     assert list(summary_df["catfile"]) == ["cat.csv"]
+
+
+def test_extract_lightcurve_defines_pid_dir_for_plot(tmp_path):
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock, patch
+    from astropy.time import Time
+    from roman_lcs.scripts import extract_lightcurve as el
+
+    class _DummyWCS:
+        def world_to_pixel(self, coords):
+            n = len(coords)
+            return np.full(n, 5.0), np.full(n, 5.0)
+
+        def pixel_to_world(self, x, y):
+            class _C:
+                ra = type("_V", (), {"deg": np.full_like(x, 250.35, dtype=float)})()
+                dec = type("_V", (), {"deg": np.full_like(x, 36.49, dtype=float)})()
+            return _C()
+
+    cat_df = pd.DataFrame({
+        "source_id": ["ROMAN J164125.56+362932.9"],
+        "ra": [250.3565],
+        "dec": [36.4925],
+        "f146_ab_mag": [20.9],
+        "f146_flux": [232.0],
+    })
+    cat_df.attrs["catalog_path"] = str(tmp_path / "cat.csv")
+
+    cube = np.ones((3, 2, 11, 11), dtype=np.float64)
+    meta_df = pd.DataFrame({
+        "mid_time": [Time(2461315.5, format="jd"), Time(2461315.6, format="jd")],
+        "in_bounds": [True, True],
+        "input_position_original": [(10.0, 10.0), (10.0, 10.0)],
+        "input_position_cutout": [(5.0, 5.0), (5.0, 5.0)],
+    })
+    gwcs_list = [_DummyWCS(), _DummyWCS()]
+
+    @contextmanager
+    def _fake_open_asdf(path, mission=None):
+        yield {"roman": {"meta": {"photometry": {"conversion_megajanskys": 0.21, "pixel_area": 2.72e-13}}}}
+
+    mock_extractor = MagicMock()
+    out_lc_dir = tmp_path / "out_lc"
+    pid_root = tmp_path / "pid01055"
+    pid_root.mkdir(parents=True)
+
+    with (
+        patch.object(el, "find_l2_files", return_value=["r0105501001001004001_0001_wfi02_f146_cal.asdf"]),
+        patch.object(el, "_get_default_mission", return_value=MagicMock()),
+        patch.object(el, "_open_asdf", side_effect=_fake_open_asdf),
+        patch.object(el, "load_catalog", return_value=cat_df),
+        patch.object(el, "make_cutout", return_value=([cube], [meta_df], [gwcs_list])),
+        patch.object(el, "find_epsf_path", return_value=str(tmp_path / "epsf.fits")),
+        patch.object(el, "load_epsf", return_value=(MagicMock(), None)),
+        patch.object(el, "LCExtractor", return_value=mock_extractor),
+        patch.object(el, "plot_diagnostics") as mock_plot,
+    ):
+        out_path = el.extract_lightcurve(
+            ra=250.3565,
+            dec=36.4925,
+            pid=1055,
+            filter_name="F146",
+            detector=2,
+            cutout_size=11,
+            output_dir=str(out_lc_dir),
+            plot=True,
+            data_dir=str(tmp_path),
+        )
+
+    assert out_path.startswith(str(out_lc_dir))
+    mock_plot.assert_called_once()
+    assert mock_plot.call_args.kwargs["output_png"].startswith(str(pid_root / "figures" / "sca02"))
