@@ -22,7 +22,11 @@ import numpy as np
 import pandas as pd
 from astropy.coordinates import SkyCoord
 
-from .utils import convert_abmag_to_l2_flux, convert_instmag_to_l2_flux, convert_l4_flux_to_l2
+from .utils import (
+    convert_abmag_to_l2_flux,
+    convert_instmag_to_l2_flux,
+    convert_l4_flux_to_l2,
+)
 
 log = logging.getLogger(__name__)
 
@@ -450,6 +454,22 @@ def _discover_bands(
     return ordered
 
 
+def _assign_flux_columns(
+    out: pd.DataFrame,
+    band: str,
+    conv: Union[
+        float,
+        np.ndarray,
+        Tuple[Union[float, np.ndarray], Union[float, np.ndarray]],
+    ],
+) -> None:
+    """Assign converted L2 flux (and optional flux error) columns onto ``out``."""
+    if isinstance(conv, tuple):
+        out[f"{band}_flux"], out[f"{band}_flux_err"] = conv
+    else:
+        out[f"{band}_flux"] = conv
+
+
 def normalize_catalog(
     raw_df: pd.DataFrame,
     *,
@@ -610,28 +630,19 @@ def normalize_catalog(
                     ab_err[pos] = (2.5 / np.log(10.0)) * (njy_err[pos] / njy[pos])
                     out[f"{band}_ab_mag_err"] = ab_err
             conv = convert_l4_flux_to_l2(njy, flux_err_njy=njy_err, meta=eff_phot_meta)
-            if njy_err is not None:
-                out[f"{band}_flux"], out[f"{band}_flux_err"] = conv
-            else:
-                out[f"{band}_flux"] = conv
+            _assign_flux_columns(out, band, conv)
         elif f"{band}_ab_mag" in out.columns:
             ab_vals = out[f"{band}_ab_mag"].to_numpy(dtype=np.float64)
             err_col_name = f"{band}_ab_mag_err"
             ab_errs = out[err_col_name].to_numpy(dtype=np.float64) if err_col_name in out.columns else None
             conv = convert_abmag_to_l2_flux(ab_vals, ab_mag_err=ab_errs, meta=eff_phot_meta)
-            if ab_errs is not None:
-                out[f"{band}_flux"], out[f"{band}_flux_err"] = conv
-            else:
-                out[f"{band}_flux"] = conv
+            _assign_flux_columns(out, band, conv)
         elif f"{band}_inst_mag" in out.columns:
             inst_vals = out[f"{band}_inst_mag"].to_numpy(dtype=np.float64)
             err_col_name = f"{band}_inst_mag_err"
             inst_errs = out[err_col_name].to_numpy(dtype=np.float64) if err_col_name in out.columns else None
             conv = convert_instmag_to_l2_flux(inst_vals, inst_mag_err=inst_errs, meta=eff_phot_meta)
-            if inst_errs is not None:
-                out[f"{band}_flux"], out[f"{band}_flux_err"] = conv
-            else:
-                out[f"{band}_flux"] = conv
+            _assign_flux_columns(out, band, conv)
 
     if keep_extra:
         for col in raw_df.columns:

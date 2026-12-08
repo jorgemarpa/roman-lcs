@@ -29,13 +29,11 @@ from roman_epsf import load_epsf
 
 from roman_lcs import LCExtractor, PhotutilsPSFAdapter
 from roman_lcs.catalog import (
-    find_catalog_path,
     format_coord_id,
     load_catalog,
 )
 from roman_lcs.utils import (
     coerce_mid_time_to_jd,
-    convert_abmag_to_l2_flux,
     plot_img_aperture,
 )
 

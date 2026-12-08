@@ -8,7 +8,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from roman_lcs import LCExtractor, convert_instmag_to_l2_flux, load_catalog, register_catalog_format
+from roman_lcs import (
+    LCExtractor,
+    convert_instmag_to_l2_flux,
+    load_catalog,
+    register_catalog_format,
+)
 from roman_lcs.catalog import parse_asdf_filename
 
 
@@ -299,6 +304,7 @@ def test_lcextractor_handles_missing_ab_mag_column():
 def test_batch_smdc_flags_and_remote_mast_l2_wiring(tmp_path):
     from contextlib import contextmanager
     from unittest.mock import MagicMock
+
     from roman_lcs.scripts import extract_batch_lightcurves as ebl
 
     args = ebl.parse_args(
@@ -479,6 +485,7 @@ def test_run_batch_local_s3_packaging_and_cleanup(tmp_path: Path):
 
 def test_execution_plan_propagation(tmp_path: Path):
     import pandas as pd
+
     from roman_lcs.scripts import extract_batch_lightcurves as ebl
     from roman_lcs.scripts import extract_lightcurve as el
 

@@ -24,14 +24,17 @@ def test_wfi_noise_floor_scalar_and_array_shapes():
 
 def test_wfi_noise_floor_monotonic_and_asymptotic_regimes():
     mags = np.linspace(13.0, 26.0, 50)
-    noise_ppm = compute_wfi_noise_floor(mags)
+    noise_ppt = compute_wfi_noise_floor(mags)
 
     # Strictly increases toward fainter magnitudes
-    assert np.all(np.diff(noise_ppm) > 0)
+    assert np.all(np.diff(noise_ppt) > 0)
 
-    # Bright limit converges to systematic_floor_ppm (default 1000 ppm)
-    bright_noise = compute_wfi_noise_floor(12.0, systematic_floor_ppm=1000.0)
-    assert np.isclose(bright_noise, 1000.0, rtol=1e-2)
+    # Bright limit converges to systematic_floor_ppm (1000 ppm == 1.0 ppt by default)
+    bright_noise_ppt = compute_wfi_noise_floor(12.0, systematic_floor_ppm=1000.0)
+    assert np.isclose(bright_noise_ppt, 1.0, rtol=1e-2)
+
+    bright_noise_ppm = compute_wfi_noise_floor(12.0, systematic_floor_ppm=1000.0, unit="ppm")
+    assert np.isclose(bright_noise_ppm, 1000.0, rtol=1e-2)
 
     # With systematic_floor_ppm=0, bright limit scales purely with Poisson shot noise (1/sqrt(F))
     # Delta mag = 2.5 => Flux ratio = 10 => Shot noise ratio = sqrt(10)
@@ -101,12 +104,14 @@ def test_components_quadrature_and_units():
 
     # Unit conversions consistency
     ppm_val = compute_wfi_noise_floor(20.0, unit="ppm")
+    ppt_val = compute_wfi_noise_floor(20.0, unit="ppt")
     rel_val = compute_wfi_noise_floor(20.0, unit="rel")
     frac_val = compute_wfi_noise_floor(20.0, unit="fraction")
     mmag_val = compute_wfi_noise_floor(20.0, unit="mmag")
     snr_val = compute_wfi_noise_floor(20.0, unit="snr")
 
     assert np.isclose(ppm_val, rel_val * 1e6)
+    assert np.isclose(ppt_val, rel_val * 1e3)
     assert np.isclose(rel_val, frac_val)
     assert np.isclose(mmag_val, (2.5 / np.log(10.0)) * 1e3 * rel_val)
     assert np.isclose(snr_val, 1.0 / rel_val)

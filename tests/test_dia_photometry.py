@@ -503,6 +503,7 @@ def test_plot_diagnostics_5x3_layout_direct_and_dia(tmp_path):
     assert ext.dia_model_cube.shape == (16, 25, 25)
 
     from unittest.mock import patch
+
     from roman_lcs.scripts import extract_lightcurve as el_mod
 
     dq_cube = np.zeros((16, 25, 25), dtype=np.int32)
@@ -548,6 +549,7 @@ def test_coerce_mid_time_to_jd_handles_mixed_types_and_nans():
     """Mixed Time objects, NaNs from failed cutouts, floats, and strings coerce to float64 JD."""
     import pytest
     from astropy.time import Time
+
     from roman_lcs.utils import coerce_mid_time_to_jd
 
     t0 = Time("2027-01-15T12:00:00", format="isot", scale="utc")

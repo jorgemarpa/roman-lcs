@@ -2203,7 +2203,7 @@ def compute_wfi_noise_floor(
     def _convert(rel_val: np.ndarray) -> Union[float, np.ndarray]:
         if unit_norm == "ppm":
             out = rel_val * 1e6
-        if unit_norm == "ppt":
+        elif unit_norm == "ppt":
             out = rel_val * 1e3
         elif unit_norm == "mmag":
             out = (2.5 / np.log(10.0)) * 1e3 * rel_val

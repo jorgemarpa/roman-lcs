@@ -35,7 +35,6 @@ from roman_epsf import load_epsf
 
 from roman_lcs import LCExtractor, PhotutilsPSFAdapter
 from roman_lcs.catalog import format_coord_id, load_catalog
-from roman_lcs.utils import coerce_mid_time_to_jd
 from roman_lcs.scripts.extract_lightcurve import (
     GWCSAdapter,
     build_output_filename,
@@ -47,6 +46,7 @@ from roman_lcs.scripts.extract_lightcurve import (
     resolve_catalog_target_id,
     resolve_pid_dir,
 )
+from roman_lcs.utils import coerce_mid_time_to_jd
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("roman_lc_extract_batch")

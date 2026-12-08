@@ -339,7 +339,9 @@ def test_summary_script_adopts_trexs_source_id_naming_only(tmp_path):
 def test_extract_lightcurve_defines_pid_dir_for_plot(tmp_path):
     from contextlib import contextmanager
     from unittest.mock import MagicMock, patch
+
     from astropy.time import Time
+
     from roman_lcs.scripts import extract_lightcurve as el
 
     class _DummyWCS:
