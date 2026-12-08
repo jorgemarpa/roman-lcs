@@ -7,6 +7,7 @@ import datetime
 import io
 import logging
 import os
+import re
 from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
@@ -56,16 +57,24 @@ def _get_short_aperture_id(key: str) -> str:
     >>> _get_short_aperture_id("aperture_10pix")
     '10P'
     """
-    if key in ("aperture_snr", "snr"):
-        return "SNR"
-    elif key in ("aperture_iso", "isophote", "iso"):
-        return "ISO"
-    elif key in ("aperture_opt", "optimal"):
-        return "OP"
-    elif key.startswith("aperture_") and key.endswith("pix"):
-        num_part = key[len("aperture_"):-len("pix")].replace(".", "_")
-        return f"{num_part}P"[:3]
-    return key.replace("aperture_", "")[:3].upper()
+    is_dia = key.endswith("_dia")
+    base_key = key[:-4] if is_dia else key
+    if base_key in ("aperture_snr", "snr"):
+        short = "SND" if is_dia else "SNR"
+        return short
+    elif base_key in ("aperture_iso", "isophote", "iso"):
+        return "ISD" if is_dia else "ISO"
+    elif base_key in ("aperture_opt", "optimal"):
+        return "OPD" if is_dia else "OP"
+    elif base_key.startswith("aperture_") and base_key.endswith("pix"):
+        num_part = base_key[len("aperture_"):-len("pix")].replace(".", "_")
+        if is_dia:
+            return f"{num_part[:2]}D".upper()
+        return f"{num_part}P"[:3].upper()
+    raw = base_key.replace("aperture_", "")
+    if is_dia:
+        return f"{raw[:2]}D".upper()
+    return raw[:3].upper()
 
 
 def write_lightcurve_fits(
@@ -160,11 +169,27 @@ def write_lightcurve_fits(
         pri_header["PROGRAM"] = (int(pid_val), "Program/Observation identification number")
         pri_header["PID"] = (int(pid_val), "Program identification number")
 
+    exec_plan = meta.get("EXECPLAN", meta.get("EXEC_PLAN", None))
+    if exec_plan is not None:
+        if isinstance(exec_plan, (int, np.integer)) or (isinstance(exec_plan, str) and exec_plan.isdigit()):
+            pri_header["EXECPLAN"] = (int(exec_plan), "Execution plan number")
+        else:
+            pri_header["EXECPLAN"] = (str(exec_plan), "Execution plan number")
+
     filter_val = meta.get("FILTER", meta.get("filter_name", None))
     if filter_val is not None:
         pri_header["FILTER"] = (str(filter_val).upper(), "Optical filter name")
 
-    det_val = meta.get("DETECTOR", meta.get("SCA", None))
+    det_val = meta.get("DETECTOR", None)
+    sca_val = meta.get("SCA", None)
+    if sca_val is None and det_val is not None:
+        m_sca = re.search(r"(\d+)$", str(det_val).strip())
+        if m_sca:
+            sca_val = int(m_sca.group(1))
+    if det_val is None and sca_val is not None:
+        det_val = f"WFI{int(sca_val):02d}"
+    if sca_val is not None:
+        pri_header["SCA"] = (int(sca_val), "Sensor Chip Assembly (SCA) number")
     if det_val is not None:
         pri_header["DETECTOR"] = (str(det_val), "Detector / Sensor Chip Assembly identifier")
 
@@ -176,9 +201,15 @@ def write_lightcurve_fits(
     if dec_val is not None:
         pri_header["DEC_OBJ"] = (float(dec_val), "[deg] Target Declination (ICRS)")
 
-    targetid = meta.get("TARGETID", meta.get("target_id", None))
+    targetid = meta.get("TARGETID", meta.get("target_id", meta.get("OBJECT", None)))
     if targetid is not None:
         pri_header["TARGETID"] = (str(targetid), "Target catalog identifier")
+
+    catfile = meta.get("CATFILE", meta.get("CATALOG_FILE", None))
+    if catfile is None and meta.get("CATPATH", None) is not None:
+        catfile = os.path.basename(str(meta["CATPATH"]))
+    if catfile is not None:
+        pri_header["CATFILE"] = (str(catfile), "Source catalog filename")
 
     cutsize = meta.get("CUTSIZE", meta.get("cutout_size", None))
     if cutsize is not None:
@@ -207,9 +238,10 @@ def write_lightcurve_fits(
 
     # Store any extra scalar metadata
     standard_keys = {
-        "TELESCOP", "INSTRUME", "MISSION", "PROGRAM", "PID", "FILTER",
-        "DETECTOR", "SCA", "RA_OBJ", "DEC_OBJ", "RA", "DEC", "TARGETID",
-        "CUTSIZE", "CREATOR", "PROCVER", "DATE", "TSTART", "TEND", "NTIMES",
+        "TELESCOP", "INSTRUME", "MISSION", "PROGRAM", "PID", "EXECPLAN", "EXEC_PLAN",
+        "FILTER", "DETECTOR", "SCA", "RA_OBJ", "DEC_OBJ", "RA", "DEC",
+        "TARGETID", "OBJECT", "CATFILE", "CATALOG_FILE", "CUTSIZE",
+        "CREATOR", "PROCVER", "DATE", "TSTART", "TEND", "NTIMES",
     }
     for k, v in meta.items():
         k_upper = str(k).upper()[:8]
@@ -249,9 +281,46 @@ def write_lightcurve_fits(
         if "fit_flag" in psf:
             cols.append(fits.Column(name="PSF_FIT_FLAG", format="J", array=np.asarray(psf["fit_flag"], dtype=np.int32)))
 
+    # DIA PSF columns
+    if "psf_dia" in lcs:
+        psf_d = lcs["psf_dia"]
+        if "flux" in psf_d:
+            cols.append(fits.Column(name="PSF_DIA_FLUX", format="E", unit="DN/s", array=np.asarray(psf_d["flux"], dtype=np.float32)))
+        if "flux_err" in psf_d:
+            cols.append(fits.Column(name="PSF_DIA_FLUX_ERR", format="E", unit="DN/s", array=np.asarray(psf_d["flux_err"], dtype=np.float32)))
+        if "chi2" in psf_d:
+            cols.append(fits.Column(name="PSF_DIA_CHI2", format="E", array=np.asarray(psf_d["chi2"], dtype=np.float32)))
+        if "quality" in psf_d:
+            cols.append(fits.Column(name="PSF_DIA_QUALITY", format="J", array=np.asarray(psf_d["quality"], dtype=np.int32)))
+        if "drow" in psf_d:
+            cols.append(fits.Column(name="PSF_DIA_DROW", format="E", unit="pix", array=np.asarray(psf_d["drow"], dtype=np.float32)))
+        if "dcol" in psf_d:
+            cols.append(fits.Column(name="PSF_DIA_DCOL", format="E", unit="pix", array=np.asarray(psf_d["dcol"], dtype=np.float32)))
+        if "row" in psf_d:
+            cols.append(fits.Column(name="PSF_DIA_ROW", format="D", unit="pix", array=np.asarray(psf_d["row"], dtype=np.float64)))
+        if "column" in psf_d:
+            cols.append(fits.Column(name="PSF_DIA_COL", format="D", unit="pix", array=np.asarray(psf_d["column"], dtype=np.float64)))
+        if "fit_flag" in psf_d:
+            cols.append(fits.Column(name="PSF_DIA_FIT_FLAG", format="J", array=np.asarray(psf_d["fit_flag"], dtype=np.int32)))
+
     # Aperture columns & metadata for header
     ap_header_cards = []
     ap_masks = {}
+
+    if "psf_dia" in lcs:
+        psf_d = lcs["psf_dia"]
+        if "ref_flux" in psf_d and np.isfinite(psf_d["ref_flux"]):
+            val = float(psf_d["ref_flux"])
+            pri_header["REF_PSF"] = (val, "[DN/s] Reference image PSF flux")
+            ap_header_cards.append(("REF_PSF", val, "[DN/s] Reference image PSF flux"))
+        if "ref_flux_err" in psf_d and np.isfinite(psf_d["ref_flux_err"]):
+            val = float(psf_d["ref_flux_err"])
+            pri_header["REFE_PSF"] = (val, "[DN/s] Reference image PSF flux error")
+            ap_header_cards.append(("REFE_PSF", val, "[DN/s] Reference image PSF flux error"))
+        if "oversampling" in psf_d and psf_d["oversampling"] is not None:
+            val_os = int(psf_d["oversampling"])
+            pri_header["DIA_OSMP"] = (val_os, "BlotBlob reference scene oversampling factor")
+            ap_header_cards.append(("DIA_OSMP", val_os, "BlotBlob reference scene oversampling factor"))
 
     # Precision metrics for PSF light curve
     if "psf" in lcs and "flux" in lcs["psf"]:
@@ -266,11 +335,31 @@ def write_lightcurve_fits(
                     ("mad", "MAD_PSF", "MAD scatter for PSF"),
                 ]:
                     val = float(psf_metrics[m_key])
-                    comment = f"[ppm] {desc}"
+                    comment = f"[ppt] {desc}"
                     pri_header[fits_k] = (val, comment)
                     ap_header_cards.append((fits_k, val, comment))
             except Exception as e:
                 log.warning(f"Failed to compute precision metrics for PSF: {e}")
+
+    # Precision metrics for DIA PSF light curve (psf_dia["flux"] already includes ref_flux baseline)
+    if "psf_dia" in lcs and "flux" in lcs["psf_dia"]:
+        psf_d = lcs["psf_dia"]
+        psf_d_flux = np.asarray(psf_d["flux"], dtype=np.float64)
+        if np.any(np.isfinite(psf_d_flux)):
+            try:
+                psf_d_metrics = compute_lightcurve_metrics(psf_d_flux, time=time_arr)
+                for m_key, fits_k, desc in [
+                    ("cdpp", "CDPP_PSD", "CDPP noise proxy for DIA PSF"),
+                    ("rms", "RMS_PSD", "RMS scatter for DIA PSF"),
+                    ("p2p", "P2P_PSD", "P2P scatter for DIA PSF"),
+                    ("mad", "MAD_PSD", "MAD scatter for DIA PSF"),
+                ]:
+                    val = float(psf_d_metrics[m_key])
+                    comment = f"[ppt] {desc}"
+                    pri_header[fits_k] = (val, comment)
+                    ap_header_cards.append((fits_k, val, comment))
+            except Exception as e:
+                log.warning(f"Failed to compute precision metrics for psf_dia: {e}")
 
     ap_field_specs = [
         ("flux", "FLUX", "E", "DN/s"),
@@ -291,10 +380,17 @@ def write_lightcurve_fits(
     if "aperture_snr" in ap_keys and "aperture_iso" in ap_keys:
         if lcs["aperture_snr"] is lcs["aperture_iso"]:
             ap_keys.remove("aperture_iso")
-    ap_keys.sort(key=lambda x: (0 if x == "aperture_snr" else (1 if x == "aperture_iso" else 2), x))
+    ap_keys.sort(
+        key=lambda x: (
+            1 if x.endswith("_dia") else 0,
+            0 if x.startswith("aperture_snr") else (1 if x.startswith("aperture_iso") else 2),
+            x,
+        )
+    )
 
     for ap_key in ap_keys:
         ap_dict = lcs[ap_key]
+        is_dia_ap = ap_key.endswith("_dia")
         prefix = format_aperture_col_prefix(ap_key)
         short_id = _get_short_aperture_id(ap_key)
 
@@ -315,32 +411,50 @@ def write_lightcurve_fits(
         # Compute summary metrics for header cards
         if "flfrcsap" in ap_dict:
             mean_flfrc = float(np.nanmean(ap_dict["flfrcsap"]))
-            ap_header_cards.append((f"FLF_{short_id}", mean_flfrc, f"Mean FLFRCSAP completeness for {ap_key}"))
+            ap_header_cards.append((f"FLF_{short_id}", mean_flfrc, f"Mean FLFRCSAP ({short_id})"))
         if "crowdsap" in ap_dict:
             mean_crowd = float(np.nanmean(ap_dict["crowdsap"]))
-            ap_header_cards.append((f"CRW_{short_id}", mean_crowd, f"Mean CROWDSAP crowdedness for {ap_key}"))
+            ap_header_cards.append((f"CRW_{short_id}", mean_crowd, f"Mean CROWDSAP ({short_id})"))
 
-        # Check for aperture mask
+        if is_dia_ap:
+            for src_k, card_pref, desc, unit_txt in [
+                ("ref_flux", "REF", f"Ref flux ({short_id})", "[DN/s] "),
+                ("ref_flux_err", "REFE", f"Ref flux err ({short_id})", "[DN/s] "),
+                ("ref_flux_corr", "REFC", f"Ref corr flux ({short_id})", "[DN/s] "),
+                ("ref_flfrcsap", "RFLF", f"Oversamp ref FLFRCSAP ({short_id})", ""),
+                ("ref_crowdsap", "RCRW", f"Oversamp ref CROWDSAP ({short_id})", ""),
+            ]:
+                val_r = ap_dict.get(src_k, np.nan)
+                if val_r is not None and np.isfinite(val_r):
+                    hk = f"{card_pref}_{short_id}"[:8]
+                    comment = f"{unit_txt}{desc}"
+                    pri_header[hk] = (float(val_r), comment)
+                    ap_header_cards.append((hk, float(val_r), comment))
+
+        # Check for aperture mask (avoid duplicating identical base mask for _dia apertures)
         if "aperture_mask" in ap_dict:
             mask_val = ap_dict["aperture_mask"]
             if isinstance(mask_val, (list, tuple)) and len(mask_val) > 0:
                 mask_2d = np.asarray(mask_val[0], dtype=bool)
-                ap_masks[ap_key] = mask_2d
                 mean_npix = float(np.mean([np.sum(m) for m in mask_val]))
             elif isinstance(mask_val, np.ndarray):
                 if mask_val.ndim == 2:
-                    ap_masks[ap_key] = mask_val.astype(bool)
+                    mask_2d = mask_val.astype(bool)
                     mean_npix = float(mask_val.sum())
                 elif mask_val.ndim == 3:
-                    ap_masks[ap_key] = mask_val[0].astype(bool)
+                    mask_2d = mask_val[0].astype(bool)
                     mean_npix = float(np.mean(mask_val.sum(axis=(1, 2))))
                 else:
+                    mask_2d = None
                     mean_npix = float(mask_val.sum())
             else:
+                mask_2d = None
                 mean_npix = 0.0
-            ap_header_cards.append((f"PIX_{short_id}", mean_npix, f"Mean active pixels in {ap_key}"))
+            if mask_2d is not None and not (is_dia_ap and ap_key[:-4] in ap_masks):
+                ap_masks[ap_key] = mask_2d
+            ap_header_cards.append((f"PIX_{short_id}", mean_npix, f"Mean active pixels ({short_id})"))
 
-        # Compute precision metrics for aperture light curve
+        # Compute precision metrics for aperture light curve (DIA flux/flux_corr already include ref baseline)
         if "flux_corr" in ap_dict and np.any(np.isfinite(ap_dict["flux_corr"])):
             target_flux = np.asarray(ap_dict["flux_corr"], dtype=np.float64)
         elif "flux" in ap_dict and np.any(np.isfinite(ap_dict["flux"])):
@@ -351,15 +465,15 @@ def write_lightcurve_fits(
         if target_flux is not None:
             try:
                 ap_metrics = compute_lightcurve_metrics(target_flux, time=time_arr)
-                for m_key, prefix, desc in [
+                for m_key, c_prefix, desc in [
                     ("cdpp", "CDPP", f"CDPP for {short_id}"),
                     ("rms", "RMS", f"RMS scatter for {short_id}"),
                     ("p2p", "P2P", f"P2P scatter for {short_id}"),
                     ("mad", "MAD", f"MAD scatter for {short_id}"),
                 ]:
-                    fits_k = f"{prefix}_{short_id}"
+                    fits_k = f"{c_prefix}_{short_id}"
                     val = float(ap_metrics[m_key])
-                    comment = f"[ppm] {desc}"
+                    comment = f"[ppt] {desc}"
                     pri_header[fits_k] = (val, comment)
                     ap_header_cards.append((fits_k, val, comment))
             except Exception as e:
@@ -523,6 +637,34 @@ def read_lightcurve_fits(
             if "PSF_FIT_FLAG" in col_names:
                 lcs["psf"]["fit_flag"] = table_data["PSF_FIT_FLAG"]
 
+        # 1b. DIA PSF component
+        if "PSF_DIA_FLUX" in col_names:
+            lcs["psf_dia"] = {
+                "time": time_arr,
+                "flux": table_data["PSF_DIA_FLUX"],
+                "flux_err": table_data["PSF_DIA_FLUX_ERR"] if "PSF_DIA_FLUX_ERR" in col_names else None,
+            }
+            if "PSF_DIA_CHI2" in col_names:
+                lcs["psf_dia"]["chi2"] = table_data["PSF_DIA_CHI2"]
+            if "PSF_DIA_QUALITY" in col_names:
+                lcs["psf_dia"]["quality"] = table_data["PSF_DIA_QUALITY"]
+            if "PSF_DIA_DROW" in col_names:
+                lcs["psf_dia"]["drow"] = table_data["PSF_DIA_DROW"]
+            if "PSF_DIA_DCOL" in col_names:
+                lcs["psf_dia"]["dcol"] = table_data["PSF_DIA_DCOL"]
+            if "PSF_DIA_ROW" in col_names:
+                lcs["psf_dia"]["row"] = table_data["PSF_DIA_ROW"]
+            if "PSF_DIA_COL" in col_names:
+                lcs["psf_dia"]["column"] = table_data["PSF_DIA_COL"]
+            if "PSF_DIA_FIT_FLAG" in col_names:
+                lcs["psf_dia"]["fit_flag"] = table_data["PSF_DIA_FIT_FLAG"]
+            if "REF_PSF" in pri_header:
+                lcs["psf_dia"]["ref_flux"] = float(pri_header["REF_PSF"])
+            if "REFE_PSF" in pri_header:
+                lcs["psf_dia"]["ref_flux_err"] = float(pri_header["REFE_PSF"])
+            if "DIA_OSMP" in pri_header:
+                lcs["psf_dia"]["oversampling"] = int(pri_header["DIA_OSMP"])
+
         # 2. Discover aperture prefixes from columns
         # Column format: AP_<SUFFIX>_<METRIC>
         aperture_prefixes = set()
@@ -575,8 +717,25 @@ def read_lightcurve_fits(
 
             if ap_key in masks_by_name:
                 ap_dict["aperture_mask"] = masks_by_name[ap_key]
+            elif ap_key.endswith("_dia") and ap_key[:-4] in masks_by_name:
+                ap_dict["aperture_mask"] = masks_by_name[ap_key[:-4]]
             elif ap_key == "aperture_iso" and "aperture_opt" in masks_by_name:
                 ap_dict["aperture_mask"] = masks_by_name["aperture_opt"]
+
+            if ap_key.endswith("_dia"):
+                short_id = _get_short_aperture_id(ap_key)
+                for dst_k, card_pref in [
+                    ("ref_flux", "REF"),
+                    ("ref_flux_err", "REFE"),
+                    ("ref_flux_corr", "REFC"),
+                    ("ref_flfrcsap", "RFLF"),
+                    ("ref_crowdsap", "RCRW"),
+                ]:
+                    hk = f"{card_pref}_{short_id}"[:8]
+                    if hk in pri_header:
+                        ap_dict[dst_k] = float(pri_header[hk])
+                if "DIA_OSMP" in pri_header:
+                    ap_dict["oversampling"] = int(pri_header["DIA_OSMP"])
 
             lcs[ap_key] = ap_dict
 

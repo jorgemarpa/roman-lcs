@@ -2,6 +2,7 @@
 
 import logging
 import os
+import warnings
 from enum import IntFlag
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -29,7 +30,12 @@ from .aperture import (
 )
 from .machine import Machine
 from .prf import RomanSimplePSF
-from .utils import _make_A_cartesian, solve_linear_model
+from .utils import (
+    _make_A_cartesian,
+    coerce_mid_time_to_jd,
+    solve_dense_linear_model_blocked,
+    solve_linear_model,
+)
 
 log = logging.getLogger(__name__)
 
@@ -163,6 +169,7 @@ class LCExtractor(Machine):
             Shape of 2D image
         """
 
+        time = coerce_mid_time_to_jd(time)
         self.ref_frame = 0
         if cadenceno is not None:
             self.cadenceno = cadenceno 
@@ -200,6 +207,9 @@ class LCExtractor(Machine):
         self._mask_pixels()
         self.median_bkg = None
         self.bkg_pixel_mask = None
+        self.diff_flux = None
+        self.diff_flux_err = None
+        self.dia_reference: Dict[int, Dict[str, Any]] = {}
         self._cached_pixel_coords = {}
         if quality_mask is None:
             self.quality_mask = np.zeros(len(time), dtype=int)
@@ -261,6 +271,18 @@ class LCExtractor(Machine):
     def bkg_pixel_mask_3d(self) -> Optional[np.ndarray]:
         if hasattr(self, "bkg_pixel_mask") and self.bkg_pixel_mask is not None:
             return self.bkg_pixel_mask.reshape((-1, *self.image_shape))
+        return None
+
+    @property
+    def diff_flux_3d(self) -> Optional[np.ndarray]:
+        if hasattr(self, "diff_flux") and self.diff_flux is not None:
+            return self.diff_flux.reshape((self.nt, *self.image_shape))
+        return None
+
+    @property
+    def diff_flux_err_3d(self) -> Optional[np.ndarray]:
+        if hasattr(self, "diff_flux_err") and self.diff_flux_err is not None:
+            return self.diff_flux_err.reshape((self.nt, *self.image_shape))
         return None
 
     @staticmethod
@@ -440,6 +462,8 @@ class LCExtractor(Machine):
         mask : numpy.ndarray
             Boolean mask with rejected pixels
         """
+        if self.sources_mag_column not in self.sources.columns:
+            return np.zeros_like(self.ra[0], dtype=bool)
         bright_mask = self.sources[self.sources_mag_column] <= magnitude_limit
 
         mask = np.array([
@@ -616,31 +640,44 @@ class LCExtractor(Machine):
         for tdx in range(self.nt):
             self.pixel_coordinates(frame_index=tdx)
 
+    def _get_cutout_pixel_grid(self) -> Tuple[np.ndarray, np.ndarray]:
+        """Return cached flattened cutout pixel coordinates `(gx_flat, gy_flat)`."""
+        ny, nx = self.image_shape
+        cached_shape = getattr(self, "_cached_cutout_grid_shape", None)
+        if cached_shape != (ny, nx):
+            gx, gy = np.meshgrid(
+                np.arange(nx, dtype=np.float64),
+                np.arange(ny, dtype=np.float64),
+                indexing="xy",
+            )
+            self._cached_cutout_gx_flat = gx.ravel()
+            self._cached_cutout_gy_flat = gy.ravel()
+            self._cached_cutout_grid_shape = (ny, nx)
+        return self._cached_cutout_gx_flat, self._cached_cutout_gy_flat
+
     def draw_scene(
         self,
         frame_index: int = 0,
         offset: Tuple[float, float] = (0.0, 0.0),
         threshold: float = 1e-7,
-    ) -> None:
+        build_sparse: bool = True,
+        return_grad: bool = False,
+    ) -> Optional[Tuple[Optional[np.ndarray], Optional[np.ndarray]]]:
         """
         Convenient function to make the scene model, optionally applying sub-pixel
         pointing offsets (offset_row, offset_col) in cutout pixel coordinates.
-        Supports fast local bounding-box evaluation with threshold clipping.
+        Uses batched spline evaluation when supported by ``self.prf_model``.
         """
-        # check of prf interpolation model exist
         if not hasattr(self, "prf_model"):
             raise AttributeError(
                 "No PRF interpolation model loaded, run `self.load_prf_model` first"
             )
 
-        # get the pixel grid for current frame
         col = self.column[frame_index]
         row = self.row[frame_index]
 
-        # get source pixel locs for current frame
         srow, scol = self.pixel_coordinates(frame_index=frame_index)
 
-        # Ensure source positions are in cutout pixel coordinates
         if np.nanmean(srow) >= row.min():
             srow_cutout = srow - row.min()
             scol_cutout = scol - col.min()
@@ -648,10 +685,37 @@ class LCExtractor(Machine):
             srow_cutout = srow
             scol_cutout = scol
 
-        # evaluate PRF at each source position with offset applied
         off_r, off_c = offset
         ny, nx = self.image_shape
         npix = ny * nx
+
+        if hasattr(self.prf_model, "evaluate_batch"):
+            gx_flat, gy_flat = self._get_cutout_pixel_grid()
+            centers_row = srow_cutout + off_r
+            centers_col = scol_cutout + off_c
+            if return_grad:
+                scene_dense, grad_r, grad_c = self.prf_model.evaluate_batch(
+                    centers_row=centers_row,
+                    centers_col=centers_col,
+                    gx_flat=gx_flat,
+                    gy_flat=gy_flat,
+                    threshold=threshold,
+                    return_grad=True,
+                )
+            else:
+                scene_dense = self.prf_model.evaluate_batch(
+                    centers_row=centers_row,
+                    centers_col=centers_col,
+                    gx_flat=gx_flat,
+                    gy_flat=gy_flat,
+                    threshold=threshold,
+                    return_grad=False,
+                )
+                grad_r, grad_c = None, None
+            self.scene_model = scene_dense
+            if build_sparse:
+                self.scene_model_sparse = sparse.csr_matrix(scene_dense)
+            return (grad_r, grad_c) if return_grad else None
 
         if hasattr(self.prf_model, "evaluate_local"):
             row_inds = []
@@ -701,8 +765,9 @@ class LCExtractor(Machine):
                         eval[eval < threshold * max_v] = 0.0
                 scene_model.append(eval.ravel())
             self.scene_model = np.array(scene_model)
-            self.scene_model_sparse = sparse.csr_matrix(self.scene_model)
-        return
+            if build_sparse:
+                self.scene_model_sparse = sparse.csr_matrix(self.scene_model)
+        return (None, None) if return_grad else None
 
     def plot_prf_model(
         self,
@@ -935,11 +1000,14 @@ class LCExtractor(Machine):
             if coords == "pixel":
                 srow = srow + self.row[frame_index].min()
                 scol = scol + self.column[frame_index].min()
-            # marker size correlates with source magnitude
-            size = self.sources.loc[:, self.sources_mag_column].to_numpy(dtype=float)  # type: ignore
-            size = np.clip(size, 15.0, 23.0)
-            size = (23 - size) / (23 - 15)
-            size = 10 + (50 - 10) * size
+            # marker size correlates with source magnitude when available
+            if self.sources_mag_column in self.sources.columns:
+                size = self.sources.loc[:, self.sources_mag_column].to_numpy(dtype=float)  # type: ignore
+                size = np.clip(size, 15.0, 23.0)
+                size = (23 - size) / (23 - 15)
+                size = 10 + (50 - 10) * size
+            else:
+                size = 25.0
             ax.scatter(
                 scol,
                 srow,
@@ -1118,19 +1186,28 @@ class LCExtractor(Machine):
         bkg_sigma: float = 3.0,
         do_aperture: bool = True,
         aperture_radius: Union[float, int, Sequence[Union[float, int]]] = 3,
+        do_isophote: bool = False,
         fit_offsets: bool = False,
         offset_max_iter: int = 5,
         offset_threshold: float = 0.01,
+        use_analytic_grad: bool = True,
         solver_method: str = "cholesky",
+        do_dia: bool = False,
+        dia_oversampling: int = 6,
+        dia_lambda_smooth: float = 0.1,
+        dia_robust: bool = False,
+        dia_oot_mask: Optional[np.ndarray] = None,
+        fit_dia_bkg: Optional[bool] = None,
+        use_fitted_offsets_for_dia: bool = True,
     ) -> None:
         """
-        Fits PRF photometry the given targets in the image accounting for backgronund
-        stars and signal.
+        Fits PRF photometry for the given targets in the image accounting for background
+        stars and signal, with optional Difference Image Analysis (DIA) via `blotblob`.
 
         Parameters
         ----------
         targets : list of int, optional
-            List of target names to fit PRF photometry for. If None or empty, all sources in
+            List of target indices to fit PRF photometry for. If None or empty, all sources in
             the image will be used.
         model_bkg : bool, optional
             Whether to model the background signal. Default is True.
@@ -1143,6 +1220,10 @@ class LCExtractor(Machine):
         aperture_radius : float, int, or sequence of numbers, optional
             Radius or list of radii for circular aperture photometry in pixels.
             Default is 3.
+        do_isophote : bool, optional
+            Whether to also compute isophote aperture photometry (`aperture_iso` /
+            `aperture_iso_dia`). Default is False (computes only SNR-optimal and
+            fixed-radius circular apertures).
         fit_offsets : bool, optional
             Whether to iteratively fit sub-pixel centroid offsets (drow, dcol) using
             scene model spatial gradients. Default is False.
@@ -1151,6 +1232,35 @@ class LCExtractor(Machine):
         offset_threshold : float, optional
             Convergence threshold in pixels for incremental sub-pixel shifts.
             Default is 0.01 pix (~1.1 mas for Roman WFI).
+        use_analytic_grad : bool, optional
+            When ``fit_offsets=True``, use exact analytical B-spline spatial
+            derivatives from ``prf_model.evaluate_batch`` when supported (falling
+            back to finite-difference ``np.gradient`` for mock/custom PRFs).
+            Default is True.
+        solver_method : str, optional
+            Linear solver method ('cholesky' or 'lu'). Default is 'cholesky'.
+        do_dia : bool, optional
+            If True, build an oversampled reference scene and per-frame difference cube
+            using `blotblob`, perform one-pass reference photometry (storing reference
+            fluxes and oversampled CROWDSAP/FLFRCSAP metadata), and extract PSF +
+            aperture photometry on the difference images with `_dia` keys. Default is False.
+        dia_oversampling : int, optional
+            Oversampling factor for `blotblob.BlotBlob.fitSceneModel` and oversampled
+            reference metric evaluation. Default is 6.
+        dia_lambda_smooth : float, optional
+            Smoothing penalty passed to `blotblob.BlotBlob.fitSceneModel`. Default is 0.1.
+        dia_robust : bool, optional
+            Whether to use Huber robust spline fitting (`RobustPenaltySpline2D`) in
+            `blotblob.BlotBlob.fitSceneModel`. Default is False.
+        dia_oot_mask : np.ndarray of bool, optional
+            Optional out-of-transit boolean mask of length `nt` (True = included in
+            reference scene fit). Defaults to all valid frames.
+        fit_dia_bkg : bool, optional
+            Whether to fit/subtract per-frame constant residual background on the
+            difference images. If None, defaults to `model_bkg`.
+        use_fitted_offsets_for_dia : bool, optional
+            When `fit_offsets=True`, refine frame registration for `blotblob` using
+            the fitted `(prf_drow, prf_dcol)` offsets. Default is True.
         """
         if targets is None or len(targets) == 0:
             targets = list(range(len(self.sources)))
@@ -1176,6 +1286,8 @@ class LCExtractor(Machine):
         self.prf_fit_flags = np.zeros(self.nt, dtype=np.int32)
         targets_nominal_row = np.zeros((self.nt, n_targets), dtype=np.float64)
         targets_nominal_col = np.zeros((self.nt, n_targets), dtype=np.float64)
+        targets_cutout_row = np.zeros((self.nt, n_targets), dtype=np.float64)
+        targets_cutout_col = np.zeros((self.nt, n_targets), dtype=np.float64)
 
         if model_bkg:
             median_bkg = self._compute_median_background(sigma=bkg_sigma)
@@ -1200,45 +1312,54 @@ class LCExtractor(Machine):
             self.bkg_model = None
             self.bkg_model_err = None
 
-        if do_aperture:
-            snr_ap_flux = np.zeros((self.nt, n_targets))
-            snr_ap_flux_err = np.zeros((self.nt, n_targets))
-            snr_ap_metrics = np.zeros((self.nt, n_targets, 2))
-            snr_centroid = np.zeros((self.nt, n_targets, 2))
-            snr_bkg_flux = np.zeros((self.nt, n_targets))
-            snr_bkg_flux_err = np.zeros((self.nt, n_targets))
-            snr_ap_quality = np.zeros((self.nt, n_targets))
-            snr_masks = np.zeros((self.nt, n_targets, np.prod(self.image_shape)), dtype=bool)
-
-            iso_ap_flux = np.zeros((self.nt, n_targets))
-            iso_ap_flux_err = np.zeros((self.nt, n_targets))
-            iso_ap_metrics = np.zeros((self.nt, n_targets, 2))
-            iso_centroid = np.zeros((self.nt, n_targets, 2))
-            iso_bkg_flux = np.zeros((self.nt, n_targets))
-            iso_bkg_flux_err = np.zeros((self.nt, n_targets))
-            iso_ap_quality = np.zeros((self.nt, n_targets))
-            iso_masks = np.zeros((self.nt, n_targets, np.prod(self.image_shape)), dtype=bool)
-
-            circ_data = {}
-            for r in radii:
-                r_key = _format_aperture_key(r)
-                circ_data[r_key] = {
-                    "radius": float(r),
-                    "flux": np.zeros((self.nt, n_targets)),
-                    "flux_err": np.zeros((self.nt, n_targets)),
-                    "metrics": np.zeros((self.nt, n_targets, 2)),
-                    "centroid": np.zeros((self.nt, n_targets, 2)),
-                    "bkg_flux": np.zeros((self.nt, n_targets)),
-                    "bkg_flux_err": np.zeros((self.nt, n_targets)),
-                    "quality": np.zeros((self.nt, n_targets)),
-                    "masks": np.zeros((self.nt, n_targets, np.prod(self.image_shape)), dtype=bool),
-                }
-
         self.precompute_pixel_coordinates()
         self.draw_scene(frame_index=0)
-        self._compute_aperture_cut()
+        if do_aperture and do_isophote:
+            self._compute_aperture_cut()
         if do_aperture:
             self._compute_snr_optimal_pixel_count()
+
+        need_target_prfs = do_dia or do_aperture
+        target_prf_evals = (
+            np.zeros((self.nt, n_targets, self.npixels), dtype=np.float64)
+            if need_target_prfs
+            else None
+        )
+        weighted_scene_flux = (
+            np.zeros((self.nt, self.npixels), dtype=np.float64)
+            if do_aperture
+            else None
+        )
+        flux_weights = (
+            np.maximum(np.asarray(self.source_flux_estimates, dtype=np.float64), 0.0)
+            if hasattr(self, "source_flux_estimates") and self.source_flux_estimates is not None
+            else None
+        )
+
+        use_dense_solver = solver_method in ("cholesky", "lu")
+        if model_bkg:
+            bkg_terms_dense = (
+                bkg_terms.toarray()
+                if sparse.issparse(bkg_terms)
+                else np.asarray(bkg_terms, dtype=np.float64)
+            )
+            bkg_terms_sq = bkg_terms_dense ** 2
+        else:
+            bkg_terms_dense = None
+            bkg_terms_sq = None
+
+        if n_targets > 0:
+            bkg_star_indices = ~np.isin(self.sources.index.values, targets)
+            has_bkg_stars = bool(bkg_star_indices.any())
+            bkg_star_flux = (
+                np.delete(self.source_flux_estimates, targets)
+                if has_bkg_stars
+                else np.empty(0, dtype=np.float64)
+            )
+        else:
+            bkg_star_indices = np.zeros(self.nsources, dtype=bool)
+            has_bkg_stars = False
+            bkg_star_flux = np.empty(0, dtype=np.float64)
 
         for tdx in tqdm(
             range(self.nt),
@@ -1258,10 +1379,26 @@ class LCExtractor(Machine):
                 col_orig = scol_nom
             targets_nominal_row[tdx, :] = row_orig[targets]
             targets_nominal_col[tdx, :] = col_orig[targets]
+            targets_cutout_row[tdx, :] = row_orig[targets] - corner_row
+            targets_cutout_col[tdx, :] = col_orig[targets] - corner_col
 
             epoch_flag = PRFFitFlag.SUCCESS
-            if np.sum(self.pixel_mask[tdx]) < 10:
+            mask_k = self.pixel_mask[tdx]
+            if np.sum(mask_k) < 10:
                 epoch_flag |= PRFFitFlag.INSUFFICIENT_UNMASKED_PIXELS
+
+            y_sub_raw = self.flux[tdx] - median_bkg[tdx]
+            y_safe_t = np.where(mask_k, y_sub_raw, 0.0)
+            safe_err2_t = np.where(mask_k, self.flux_err[tdx] ** 2, 1.0)
+            inv_var_t = np.where(mask_k, 1.0 / safe_err2_t, 0.0)
+
+            if model_bkg and bkg_terms_dense is not None:
+                Bw_t = bkg_terms_dense * inv_var_t[None, :]
+                G_bb_t = Bw_t @ bkg_terms_dense.T
+                rhs_b_t = Bw_t @ y_safe_t
+            else:
+                G_bb_t = None
+                rhs_b_t = None
 
             drow_acc = 0.0
             dcol_acc = 0.0
@@ -1269,66 +1406,113 @@ class LCExtractor(Machine):
             if fit_offsets:
                 converged = False
                 last_w = None
+                last_step = np.inf
+                need_final_redraw = True
                 for it in range(offset_max_iter):
-                    self.draw_scene(frame_index=tdx, offset=(drow_acc, dcol_acc))
-                    mean_model = getattr(self, "scene_model_sparse", sparse.csr_matrix(self.scene_model))
-                    if len(targets) > 0:
-                        targets_models = mean_model[targets]
-                        bkg_star_indices = ~np.isin(self.sources.index.values, targets)
-                        if bkg_star_indices.any():
-                            bkg_star_model = mean_model[bkg_star_indices]
-                            bkg_star_flux = np.delete(self.source_flux_estimates, targets)
-                            bkg_star_scene = bkg_star_model.T.dot(bkg_star_flux)[None, :]
-                            stellar_models = sparse.vstack([targets_models, sparse.csr_matrix(bkg_star_scene)]).tocsr()
+                    grads = self.draw_scene(
+                        frame_index=tdx,
+                        offset=(drow_acc, dcol_acc),
+                        build_sparse=(not use_dense_solver),
+                        return_grad=use_analytic_grad,
+                    )
+                    mean_dense = np.asarray(self.scene_model, dtype=np.float64)
+                    if n_targets > 0:
+                        targets_dense = mean_dense[targets]
+                        if has_bkg_stars:
+                            bkg_star_scene = (bkg_star_flux @ mean_dense[bkg_star_indices])[None, :]
+                            stellar_dense = np.vstack([targets_dense, bkg_star_scene])
                         else:
-                            stellar_models = targets_models
+                            stellar_dense = targets_dense
                     else:
-                        stellar_models = mean_model
+                        stellar_dense = mean_dense
 
-                    # Get current estimate of stellar fluxes
+                    n_stellar = stellar_dense.shape[0]
                     if last_w is None:
-                        init_m = stellar_models
-                        if model_bkg:
-                            init_m = sparse.vstack([init_m, bkg_terms]).tocsr()
                         try:
-                            w_init = solve_linear_model(
-                                init_m.T,
-                                y=self.flux[tdx] - median_bkg[tdx],
-                                y_err=self.flux_err[tdx],
-                                errors=False,
-                                k=self.pixel_mask[tdx],
-                                method=solver_method,
-                            )
-                            w_stellar = w_init[:stellar_models.shape[0]]
+                            if use_dense_solver:
+                                w_init = solve_dense_linear_model_blocked(
+                                    A_var_T=stellar_dense,
+                                    y_safe=y_safe_t,
+                                    inv_var=inv_var_t,
+                                    B_T=bkg_terms_dense,
+                                    B_gram=G_bb_t,
+                                    B_rhs=rhs_b_t,
+                                    errors=False,
+                                    method=solver_method,
+                                )
+                            else:
+                                init_m = sparse.csr_matrix(stellar_dense)
+                                if model_bkg:
+                                    init_m = sparse.vstack([init_m, bkg_terms]).tocsr()
+                                w_init = solve_linear_model(
+                                    init_m.T,
+                                    y=y_sub_raw,
+                                    y_err=self.flux_err[tdx],
+                                    errors=False,
+                                    k=mask_k,
+                                    method=solver_method,
+                                )
+                            w_stellar = w_init[:n_stellar]
                         except Exception:
-                            w_stellar = np.array([self.source_flux_estimates[t] for t in targets])
-                            if len(targets) > 0 and bkg_star_indices.any():
+                            w_stellar = np.array(
+                                [self.source_flux_estimates[t] for t in targets],
+                                dtype=np.float64,
+                            )
+                            if n_targets > 0 and has_bkg_stars:
                                 w_stellar = np.append(w_stellar, 1.0)
                     else:
-                        w_stellar = last_w[:stellar_models.shape[0]]
+                        w_stellar = last_w[:n_stellar]
 
-                    stellar_scene_1d = stellar_models.T.dot(w_stellar).ravel()
-                    stellar_scene_2d = stellar_scene_1d.reshape(self.image_shape)
-                    dM_dr, dM_dc = np.gradient(stellar_scene_2d)
-                    G_row = -dM_dr.ravel()
-                    G_col = -dM_dc.ravel()
+                    if (
+                        use_analytic_grad
+                        and grads is not None
+                        and grads[0] is not None
+                        and grads[1] is not None
+                    ):
+                        grad_r_all, grad_c_all = grads
+                        if n_targets > 0:
+                            w_full = np.zeros(self.nsources, dtype=np.float64)
+                            w_full[targets] = w_stellar[:n_targets]
+                            if has_bkg_stars:
+                                w_full[bkg_star_indices] = w_stellar[n_targets] * bkg_star_flux
+                        else:
+                            w_full = w_stellar
+                        G_row = -(w_full @ grad_r_all)
+                        G_col = -(w_full @ grad_c_all)
+                    else:
+                        stellar_scene_2d = (w_stellar @ stellar_dense).reshape(self.image_shape)
+                        dM_dr, dM_dc = np.gradient(stellar_scene_2d)
+                        G_row = -dM_dr.ravel()
+                        G_col = -dM_dc.ravel()
 
-                    grad_models = sparse.csr_matrix(np.vstack([G_row, G_col]))
-                    iter_model = sparse.vstack([stellar_models, grad_models]).tocsr()
-                    idx_Grow = stellar_models.shape[0]
-                    idx_Gcol = idx_Grow + 1
-                    if model_bkg:
-                        iter_model = sparse.vstack([iter_model, bkg_terms]).tocsr()
+                    idx_Grow = n_stellar
+                    idx_Gcol = n_stellar + 1
+                    iter_var_dense = np.vstack([stellar_dense, G_row[None, :], G_col[None, :]])
 
                     try:
-                        w, werr = solve_linear_model(
-                            iter_model.T,
-                            y=self.flux[tdx] - median_bkg[tdx],
-                            y_err=self.flux_err[tdx],
-                            errors=True,
-                            k=self.pixel_mask[tdx],
-                            method=solver_method,
-                        )
+                        if use_dense_solver:
+                            w, werr = solve_dense_linear_model_blocked(
+                                A_var_T=iter_var_dense,
+                                y_safe=y_safe_t,
+                                inv_var=inv_var_t,
+                                B_T=bkg_terms_dense,
+                                B_gram=G_bb_t,
+                                B_rhs=rhs_b_t,
+                                errors=True,
+                                method=solver_method,
+                            )
+                        else:
+                            iter_model = sparse.csr_matrix(iter_var_dense)
+                            if model_bkg:
+                                iter_model = sparse.vstack([iter_model, bkg_terms]).tocsr()
+                            w, werr = solve_linear_model(
+                                iter_model.T,
+                                y=y_sub_raw,
+                                y_err=self.flux_err[tdx],
+                                errors=True,
+                                k=mask_k,
+                                method=solver_method,
+                            )
                         if not np.all(np.isfinite(w)):
                             epoch_flag |= PRFFitFlag.NON_FINITE_WEIGHTS
                             break
@@ -1340,18 +1524,23 @@ class LCExtractor(Machine):
                     delta_r = float(w[idx_Grow])
                     delta_c = float(w[idx_Gcol])
 
-                    if max(abs(delta_r), abs(delta_c)) > 1.5 or max(abs(drow_acc + delta_r), abs(dcol_acc + delta_c)) > 2.0:
+                    if (
+                        max(abs(delta_r), abs(delta_c)) > 1.5
+                        or max(abs(drow_acc + delta_r), abs(dcol_acc + delta_c)) > 2.0
+                    ):
                         epoch_flag |= PRFFitFlag.DIVERGED_OFFSET
 
-                    step_r = np.clip(delta_r, -0.5, 0.5)
-                    step_c = np.clip(delta_c, -0.5, 0.5)
+                    step_r = float(np.clip(delta_r, -0.5, 0.5))
+                    step_c = float(np.clip(delta_c, -0.5, 0.5))
                     drow_acc += step_r
                     dcol_acc += step_c
+                    last_step = max(abs(step_r), abs(step_c))
 
                     last_w = w
 
                     if max(abs(delta_r), abs(delta_c)) < offset_threshold:
                         converged = True
+                        need_final_redraw = last_step > 1e-10
                         break
 
                 if not converged:
@@ -1359,81 +1548,104 @@ class LCExtractor(Machine):
                     if it == offset_max_iter - 1:
                         epoch_flag |= PRFFitFlag.MAX_ITER_REACHED
 
-                # Draw scene at final converged offset
-                self.draw_scene(frame_index=tdx, offset=(drow_acc, dcol_acc))
+                if need_final_redraw:
+                    self.draw_scene(
+                        frame_index=tdx,
+                        offset=(drow_acc, dcol_acc),
+                        build_sparse=(not use_dense_solver),
+                    )
             else:
-                # update scene model due to pixel grid offsets
-                self.draw_scene(frame_index=tdx)
-
-            mean_model = getattr(self, "scene_model_sparse", sparse.csr_matrix(self.scene_model))
-            if len(targets) > 0:
-                targets_models = mean_model[targets]
-                # get background stars PSF model
-                bkg_star_indices = ~np.isin(self.sources.index.values, targets)
-                if bkg_star_indices.any():
-                    bkg_star_model = mean_model[bkg_star_indices]
-                    bkg_star_flux = np.delete(self.source_flux_estimates, targets)
-                    # compute background star scene
-                    bkg_star_model = bkg_star_model.T.dot(bkg_star_flux)[None, :]
-                    bkg_star_model = sparse.csr_matrix(bkg_star_model)
-                    # stack linear model with target, bkg stars and bkg signal
-                    model = sparse.vstack([targets_models, bkg_star_model]).tocsr()
-                else:
-                    model = targets_models
-            else:
-                model = mean_model
-            if model_bkg:
-                model = sparse.vstack([model, bkg_terms]).tocsr()
-
-            # solve linear model with current flux (with median background subtracted)
-            try:
-                w, werr = solve_linear_model(
-                    model.T,
-                    y=self.flux[tdx] - median_bkg[tdx],
-                    y_err=self.flux_err[tdx],
-                    errors=True,
-                    k=self.pixel_mask[tdx],
-                    method=solver_method,
+                self.draw_scene(
+                    frame_index=tdx,
+                    build_sparse=(not use_dense_solver),
                 )
+
+            mean_dense = np.asarray(self.scene_model, dtype=np.float64)
+            if n_targets > 0:
+                targets_dense = mean_dense[targets]
+                if has_bkg_stars:
+                    bkg_star_scene = (bkg_star_flux @ mean_dense[bkg_star_indices])[None, :]
+                    model_var_dense = np.vstack([targets_dense, bkg_star_scene])
+                else:
+                    model_var_dense = targets_dense
+            else:
+                model_var_dense = mean_dense
+
+            if target_prf_evals is not None and n_targets > 0:
+                target_prf_evals[tdx] = mean_dense[targets]
+            if weighted_scene_flux is not None:
+                if flux_weights is not None:
+                    weighted_scene_flux[tdx] = flux_weights @ mean_dense
+                else:
+                    weighted_scene_flux[tdx] = np.sum(mean_dense, axis=0)
+
+            n_model_rows = model_var_dense.shape[0] + (n_bkg_terms if model_bkg else 0)
+            try:
+                if use_dense_solver:
+                    w, werr = solve_dense_linear_model_blocked(
+                        A_var_T=model_var_dense,
+                        y_safe=y_safe_t,
+                        inv_var=inv_var_t,
+                        B_T=bkg_terms_dense,
+                        B_gram=G_bb_t,
+                        B_rhs=rhs_b_t,
+                        errors=True,
+                        method=solver_method,
+                    )
+                else:
+                    model_sp = sparse.csr_matrix(model_var_dense)
+                    if model_bkg:
+                        model_sp = sparse.vstack([model_sp, bkg_terms]).tocsr()
+                    w, werr = solve_linear_model(
+                        model_sp.T,
+                        y=y_sub_raw,
+                        y_err=self.flux_err[tdx],
+                        errors=True,
+                        k=mask_k,
+                        method=solver_method,
+                    )
                 if not np.all(np.isfinite(w)):
                     epoch_flag |= PRFFitFlag.NON_FINITE_WEIGHTS
                 targets_prf_flux[tdx, :] = w[:n_targets]
                 targets_prf_flux_err[tdx, :] = werr[:n_targets]
-                scene_model[tdx] = model.T.dot(w).ravel() + median_bkg[tdx]
-                if model_bkg:
+
+                n_var_rows = model_var_dense.shape[0]
+                fitted_scene = (w[:n_var_rows] @ model_var_dense) + median_bkg[tdx]
+                if model_bkg and bkg_terms_dense is not None:
                     w_bkg = w[-n_bkg_terms:]
                     werr_bkg = werr[-n_bkg_terms:]
-                    # Strictly evaluate bkg_terms basis (excluding background stars):
-                    bkg_f = bkg_terms.T.dot(w_bkg).ravel()
-                    bkg_var = (bkg_terms.power(2)).T.dot(werr_bkg**2).ravel()
+                    bkg_f = w_bkg @ bkg_terms_dense
+                    fitted_scene = fitted_scene + bkg_f
+                    bkg_var = (werr_bkg ** 2) @ bkg_terms_sq
                     total_bkg_f = bkg_f + median_bkg[tdx]
                     poisson_var = np.clip(total_bkg_f, 0, None)
                     bkg_var = np.where(
                         np.isfinite(bkg_var) & (bkg_var >= 0), bkg_var, poisson_var
                     )
-                    bkg_err = np.sqrt(bkg_var)
-
                     self.bkg_flux[tdx] = total_bkg_f
-                    self.bkg_flux_err[tdx] = bkg_err
+                    self.bkg_flux_err[tdx] = np.sqrt(bkg_var)
+                scene_model[tdx] = fitted_scene
 
-                if self.bkg_model is not None and model.shape[0] > n_targets:
-                    # Account for diffuse background signal plus background stars (everything but targets)
-                    non_target_model = model[n_targets:]
+                if self.bkg_model is not None and n_model_rows > n_targets:
+                    if n_var_rows > n_targets and model_bkg and bkg_terms_dense is not None:
+                        non_target_dense = np.vstack([model_var_dense[n_targets:], bkg_terms_dense])
+                    elif n_var_rows > n_targets:
+                        non_target_dense = model_var_dense[n_targets:]
+                    else:
+                        non_target_dense = bkg_terms_dense
                     w_non_target = w[n_targets:]
                     werr_non_target = werr[n_targets:]
-                    bkg_mod_f = non_target_model.T.dot(w_non_target).ravel()
+                    bkg_mod_f = w_non_target @ non_target_dense
                     total_bkg_mod_f = bkg_mod_f + median_bkg[tdx]
-                    bkg_mod_var = (non_target_model.power(2)).T.dot(werr_non_target**2).ravel()
+                    bkg_mod_var = (werr_non_target ** 2) @ (non_target_dense ** 2)
                     poisson_mod_var = np.clip(total_bkg_mod_f, 0, None)
                     bkg_mod_var = np.where(
                         np.isfinite(bkg_mod_var) & (bkg_mod_var >= 0),
                         bkg_mod_var,
                         poisson_mod_var,
                     )
-                    bkg_mod_err = np.sqrt(bkg_mod_var)
-
                     self.bkg_model[tdx] = total_bkg_mod_f
-                    self.bkg_model_err[tdx] = bkg_mod_err
+                    self.bkg_model_err[tdx] = np.sqrt(bkg_mod_var)
             except np.linalg.LinAlgError as e:
                 log.error(f"Error solving linear model: {e}")
                 log.error("Skipping PRF fit for this cadence.")
@@ -1441,74 +1653,30 @@ class LCExtractor(Machine):
                 targets_prf_flux[tdx, :] = -1e6
                 targets_prf_flux_err[tdx, :] = -1e6
 
-            # Check for negative flux in targets
             if np.any(targets_prf_flux[tdx, :] < 0):
                 epoch_flag |= PRFFitFlag.NEGATIVE_FLUX
 
-            # reduced chi2
             if tdx == 0:
-                model_rank = np.linalg.matrix_rank(model.toarray())
+                full_m_rank = (
+                    np.vstack([model_var_dense, bkg_terms_dense])
+                    if (model_bkg and bkg_terms_dense is not None)
+                    else model_var_dense
+                )
+                model_rank = np.linalg.matrix_rank(full_m_rank)
             model_chi2[tdx] = ((self.flux[tdx] - scene_model[tdx]) ** 2).sum() / (
                 np.prod(self.image_shape) - model_rank
             )
             if model_chi2[tdx] > 10.0:
                 epoch_flag |= PRFFitFlag.HIGH_CHI2
 
-            # quality mask with sat and bad pixels
             psf_quality[tdx] = (~self.pixel_mask[tdx]).sum()
 
             self.prf_drow[tdx] = drow_acc
             self.prf_dcol[tdx] = dcol_acc
             self.prf_fit_flags[tdx] = epoch_flag
 
-            # do aperture photometry for targets
-            if do_aperture:
-                # 1. SNR optimal aperture (default)
-                ap_flux, snr_mask = self._single_frame_aperture_photometry(
-                    frame_index=tdx,
-                    targets=targets,
-                    aperture_type="snr",
-                )
-                snr_ap_flux[tdx] = ap_flux[:, 0]
-                snr_ap_flux_err[tdx] = ap_flux[:, 1]
-                snr_ap_metrics[tdx] = ap_flux[:, 2:4]
-                snr_centroid[tdx] = ap_flux[:, 4:6]
-                snr_bkg_flux[tdx] = ap_flux[:, 6]
-                snr_bkg_flux_err[tdx] = ap_flux[:, 7]
-                snr_ap_quality[tdx] = ap_flux[:, 8]
-                snr_masks[tdx] = snr_mask
-
-                # 2. Isophote aperture (uses self.prf_cut)
-                iso_flux, iso_mask = self._single_frame_aperture_photometry(
-                    frame_index=tdx,
-                    targets=targets,
-                    aperture_type="iso",
-                )
-                iso_ap_flux[tdx] = iso_flux[:, 0]
-                iso_ap_flux_err[tdx] = iso_flux[:, 1]
-                iso_ap_metrics[tdx] = iso_flux[:, 2:4]
-                iso_centroid[tdx] = iso_flux[:, 4:6]
-                iso_bkg_flux[tdx] = iso_flux[:, 6]
-                iso_bkg_flux_err[tdx] = iso_flux[:, 7]
-                iso_ap_quality[tdx] = iso_flux[:, 8]
-                iso_masks[tdx] = iso_mask
-
-                # 3. Circular apertures
-                for r_key, cdict in circ_data.items():
-                    c_flux, c_mask = self._single_frame_aperture_photometry(
-                        frame_index=tdx,
-                        targets=targets,
-                        aperture_type="circular",
-                        radius=cdict["radius"],
-                    )
-                    cdict["flux"][tdx] = c_flux[:, 0]
-                    cdict["flux_err"][tdx] = c_flux[:, 1]
-                    cdict["metrics"][tdx] = c_flux[:, 2:4]
-                    cdict["centroid"][tdx] = c_flux[:, 4:6]
-                    cdict["bkg_flux"][tdx] = c_flux[:, 6]
-                    cdict["bkg_flux_err"][tdx] = c_flux[:, 7]
-                    cdict["quality"][tdx] = c_flux[:, 8]
-                    cdict["masks"][tdx] = c_mask
+        if use_dense_solver and hasattr(self, "scene_model"):
+            self.scene_model_sparse = sparse.csr_matrix(self.scene_model)
 
         self.scene_model_cube = scene_model
 
@@ -1530,79 +1698,816 @@ class LCExtractor(Machine):
                 "fit_flag": self.prf_fit_flags,
             }
 
+        ap_masks_dict: Optional[Dict[str, np.ndarray]] = None
         if do_aperture:
-            snr_masks_arr = snr_masks
-            iso_masks_arr = iso_masks
-            self.aperture_masks = snr_masks_arr
-            for sdx, snum in enumerate(targets):
-                snr_flux_corr, snr_flux_err_corr = correct_aperture_flux(
-                    flux=snr_ap_flux[:, sdx],
-                    flux_err=snr_ap_flux_err[:, sdx],
-                    flfrcsap=snr_ap_metrics[:, sdx, 0],
-                    crowdsap=snr_ap_metrics[:, sdx, 1],
-                )
-                snr_dict = {
-                    "time": self.time,
-                    "flux": snr_ap_flux[:, sdx],
-                    "flux_err": snr_ap_flux_err[:, sdx],
-                    "flux_corr": snr_flux_corr,
-                    "flux_err_corr": snr_flux_err_corr,
-                    "flfrcsap": snr_ap_metrics[:, sdx, 0],
-                    "crowdsap": snr_ap_metrics[:, sdx, 1],
-                    "centroid_x": targets_nominal_col[:, sdx] + snr_centroid[:, sdx, 0],
-                    "centroid_y": targets_nominal_row[:, sdx] + snr_centroid[:, sdx, 1],
-                    "bkg_flux": snr_bkg_flux[:, sdx],
-                    "bkg_flux_err": snr_bkg_flux_err[:, sdx],
-                    "aperture_mask": snr_masks_arr[:, sdx, :],
-                    "quality": snr_ap_quality[:, sdx],
-                }
-                iso_flux_corr, iso_flux_err_corr = correct_aperture_flux(
-                    flux=iso_ap_flux[:, sdx],
-                    flux_err=iso_ap_flux_err[:, sdx],
-                    flfrcsap=iso_ap_metrics[:, sdx, 0],
-                    crowdsap=iso_ap_metrics[:, sdx, 1],
-                )
-                iso_dict = {
-                    "time": self.time,
-                    "flux": iso_ap_flux[:, sdx],
-                    "flux_err": iso_ap_flux_err[:, sdx],
-                    "flux_corr": iso_flux_corr,
-                    "flux_err_corr": iso_flux_err_corr,
-                    "flfrcsap": iso_ap_metrics[:, sdx, 0],
-                    "crowdsap": iso_ap_metrics[:, sdx, 1],
-                    "centroid_x": targets_nominal_col[:, sdx] + iso_centroid[:, sdx, 0],
-                    "centroid_y": targets_nominal_row[:, sdx] + iso_centroid[:, sdx, 1],
-                    "bkg_flux": iso_bkg_flux[:, sdx],
-                    "bkg_flux_err": iso_bkg_flux_err[:, sdx],
-                    "aperture_mask": iso_masks_arr[:, sdx, :],
-                    "quality": iso_ap_quality[:, sdx],
-                }
-                self.lcs[snum]["aperture_snr"] = snr_dict
-                self.lcs[snum]["aperture_iso"] = iso_dict
+            ap_masks_dict = self._build_aperture_masks_batch(
+                targets=targets,
+                target_prf_evals=target_prf_evals,
+                targets_cutout_row=targets_cutout_row,
+                targets_cutout_col=targets_cutout_col,
+                radii=radii,
+                primary_aperture_type="snr",
+                do_isophote=do_isophote,
+            )
+            self.aperture_masks = ap_masks_dict.get("aperture_snr")
+            direct_ap_results = self._measure_aperture_photometry_vectorized(
+                ap_masks_dict=ap_masks_dict,
+                targets=targets,
+                data_sub=(self.flux - self.bkg_flux) if self.bkg_flux is not None else self.flux,
+                var_pix=(
+                    (self.flux_err ** 2) + (self.bkg_flux_err ** 2)
+                    if self.bkg_flux_err is not None
+                    else (self.flux_err ** 2)
+                ),
+                valid_mask=self.pixel_mask,
+                bkg_pix=self.bkg_flux,
+                bkg_var=(self.bkg_flux_err ** 2) if self.bkg_flux_err is not None else None,
+                target_prf_evals=target_prf_evals,
+                weighted_scene_flux=weighted_scene_flux,
+                targets_nominal_row=targets_nominal_row,
+                targets_nominal_col=targets_nominal_col,
+            )
+            self._populate_aperture_lcs(
+                targets=targets,
+                ap_results=direct_ap_results,
+                ap_masks_dict=ap_masks_dict,
+                targets_nominal_row=targets_nominal_row,
+                targets_nominal_col=targets_nominal_col,
+            )
 
-                for r_key, cdict in circ_data.items():
-                    cmasks_arr = cdict["masks"]
-                    c_flux_corr, c_flux_err_corr = correct_aperture_flux(
-                        flux=cdict["flux"][:, sdx],
-                        flux_err=cdict["flux_err"][:, sdx],
-                        flfrcsap=cdict["metrics"][:, sdx, 0],
-                        crowdsap=cdict["metrics"][:, sdx, 1],
+        if do_dia:
+            resolved_fit_dia_bkg = model_bkg if fit_dia_bkg is None else bool(fit_dia_bkg)
+            self._run_dia_photometry(
+                targets=targets,
+                target_prf_evals=target_prf_evals,
+                targets_nominal_row=targets_nominal_row,
+                targets_nominal_col=targets_nominal_col,
+                do_aperture=do_aperture,
+                do_isophote=do_isophote,
+                ap_masks_dict=ap_masks_dict,
+                radii=radii,
+                model_bkg=model_bkg,
+                bkg_nknots=bkg_nknots,
+                bkg_sigma=bkg_sigma,
+                fit_dia_bkg=resolved_fit_dia_bkg,
+                solver_method=solver_method,
+                oversampling=dia_oversampling,
+                lambda_smooth=dia_lambda_smooth,
+                robust=dia_robust,
+                oot_mask=dia_oot_mask,
+                use_fitted_offsets=use_fitted_offsets_for_dia,
+            )
+
+        return
+
+    def _evaluate_psf_on_grid(
+        self,
+        dcol_grid: np.ndarray,
+        drow_grid: np.ndarray,
+    ) -> np.ndarray:
+        """Evaluate unit-flux `self.prf_model` on arbitrary coordinate offsets (dcol, drow)."""
+        dcol_arr = np.asarray(dcol_grid, dtype=np.float64)
+        drow_arr = np.asarray(drow_grid, dtype=np.float64)
+        out = np.zeros(dcol_arr.shape, dtype=np.float64)
+
+        if hasattr(self.prf_model, "interp_func") and hasattr(self.prf_model.interp_func, "grid"):
+            gx, gy = self.prf_model.interp_func.grid
+            in_bounds = (
+                (dcol_arr >= float(gx[0]))
+                & (dcol_arr <= float(gx[-1]))
+                & (drow_arr >= float(gy[0]))
+                & (drow_arr <= float(gy[-1]))
+            )
+        else:
+            in_bounds = np.isfinite(dcol_arr) & np.isfinite(drow_arr)
+
+        if not np.any(in_bounds):
+            return out
+
+        if hasattr(self.prf_model, "evaluate_from_array"):
+            vals = self.prf_model.evaluate_from_array(
+                dcol_arr[in_bounds], drow_arr[in_bounds]
+            )
+            out[in_bounds] = np.nan_to_num(np.asarray(vals, dtype=np.float64), nan=0.0)
+        elif hasattr(self.prf_model, "epsf"):
+            vals = self.prf_model.epsf.evaluate(
+                dcol_arr[in_bounds], drow_arr[in_bounds], flux=1.0, x_0=0.0, y_0=0.0
+            )
+            out[in_bounds] = np.nan_to_num(np.asarray(vals, dtype=np.float64), nan=0.0)
+        else:
+            raise AttributeError(
+                "prf_model must define `evaluate_from_array` or `epsf` for grid evaluation."
+            )
+        return out
+
+    def _build_blotblob_difference_cube(
+        self,
+        target_idx: int,
+        oversampling: int = 6,
+        lambda_smooth: float = 0.1,
+        robust: bool = False,
+        deg: int = 3,
+        oot_mask: Optional[np.ndarray] = None,
+        use_fitted_offsets: bool = True,
+    ) -> Tuple[Any, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Build an oversampled reference scene and difference image cube via `blotblob`.
+
+        Returns
+        -------
+        bb : blotblob.BlotBlob
+            Fitted BlotBlob instance holding `SceneModel` and `DiffImages`.
+        diff_3d : np.ndarray
+            Difference flux cube of shape `(nt, ny, nx)`.
+        in_bounds : np.ndarray
+            Boolean validity mask of length `nt`.
+        aligned_col_cut : np.ndarray
+            Per-frame target column position in cutout pixels (len `nt`).
+        aligned_row_cut : np.ndarray
+            Per-frame target row position in cutout pixels (len `nt`).
+        """
+        try:
+            from astropy.time import Time
+            from blotblob import BlotBlob
+            from blotblob.cutouts import Cube3
+        except ImportError as exc:
+            raise ImportError(
+                "The `blotblob` package is required for Difference Image Analysis (`do_dia=True`). "
+                "Install it from https://github.com/robertfwilson/blot-blob."
+            ) from exc
+
+        ny, nx = self.image_shape
+        flux_3d = self.flux_3d
+        flux_err_3d = self.flux_err_3d
+        pix_mask_3d = self.pixel_mask.reshape((self.nt, ny, nx))
+
+        in_bounds = np.any(np.isfinite(flux_3d), axis=(1, 2)) & (
+            np.sum(pix_mask_3d, axis=(1, 2)) >= 10
+        )
+        aligned_col_cut = np.full(self.nt, np.nan, dtype=np.float64)
+        aligned_row_cut = np.full(self.nt, np.nan, dtype=np.float64)
+        pos_list: List[Any] = []
+
+        has_offsets = (
+            use_fitted_offsets
+            and hasattr(self, "prf_dcol")
+            and hasattr(self, "prf_drow")
+            and hasattr(self, "prf_fit_flags")
+        )
+
+        for tdx in range(self.nt):
+            srow, scol = self.pixel_coordinates(frame_index=tdx)
+            corner_row = float(self.row[tdx].min())
+            corner_col = float(self.column[tdx].min())
+            if np.nanmean(srow) >= corner_row:
+                r_cut = float(srow[target_idx] - corner_row)
+                c_cut = float(scol[target_idx] - corner_col)
+            else:
+                r_cut = float(srow[target_idx])
+                c_cut = float(scol[target_idx])
+
+            if has_offsets:
+                bad_off = bool(
+                    int(self.prf_fit_flags[tdx])
+                    & (PRFFitFlag.LINALG_FAILED | PRFFitFlag.DIVERGED_OFFSET)
+                )
+                if (
+                    not bad_off
+                    and np.isfinite(self.prf_dcol[tdx])
+                    and np.isfinite(self.prf_drow[tdx])
+                ):
+                    c_cut += float(self.prf_dcol[tdx])
+                    r_cut += float(self.prf_drow[tdx])
+
+            if in_bounds[tdx] and np.isfinite(c_cut) and np.isfinite(r_cut):
+                aligned_col_cut[tdx] = c_cut
+                aligned_row_cut[tdx] = r_cut
+                pos_list.append((c_cut, r_cut))
+            else:
+                in_bounds[tdx] = False
+                pos_list.append((np.nan, np.nan))
+
+        if not np.any(in_bounds):
+            raise ValueError("No valid in-bounds frames available to build BlotBlob reference scene.")
+
+        safe_err_3d = np.where(np.isfinite(flux_err_3d) & (flux_err_3d > 0), flux_err_3d, np.nan)
+        dq_3d = np.where(~pix_mask_3d, 1, 0)
+
+        meta_df = pd.DataFrame(
+            {
+                "in_bounds": in_bounds,
+                "input_position_cutout": pos_list,
+                "mid_time": Time(coerce_mid_time_to_jd(self.time), format="jd"),
+            }
+        )
+        cutout_dict = {
+            "flux": flux_3d,
+            "flux_err": safe_err_3d,
+            "dq": dq_3d,
+            "meta": [meta_df],
+        }
+
+        cube = Cube3(cutout_dict, dumo=False)
+        bb = BlotBlob(cube, prfmodel=None, oot_mask=oot_mask, qflags=["DO_NOT_USE"])
+        bb.fitSceneModel(
+            oot_mask=oot_mask,
+            oversampling=oversampling,
+            robust=robust,
+            deg=deg,
+            calculate_lu=False,
+            lambda_smooth=lambda_smooth,
+        )
+        diff_3d = bb.calcDiffImages(return_uncertainty=False)
+        return bb, diff_3d, in_bounds, aligned_col_cut, aligned_row_cut
+
+    def _evaluate_dia_reference_frame(
+        self,
+        bb: Any,
+        target_idx: int,
+        oversampling: int,
+        in_bounds: np.ndarray,
+        aligned_col_cut: np.ndarray,
+        aligned_row_cut: np.ndarray,
+        model_bkg: bool,
+        bkg_nknots: int,
+        bkg_sigma: float,
+        radii: List[Union[float, int]],
+        solver_method: str,
+        oot_mask: Optional[np.ndarray] = None,
+        do_isophote: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Evaluate the BlotBlob reference scene on a native pixel grid, perform one-pass
+        PSF + aperture photometry, and compute oversampled CROWDSAP and FLFRCSAP metrics.
+        """
+        ny, nx = self.image_shape
+        npix = ny * nx
+        cx_ref = float(nx // 2)
+        cy_ref = float(ny // 2)
+
+        ref_dcol_1d = np.arange(nx, dtype=np.float64) - cx_ref
+        ref_drow_1d = np.arange(ny, dtype=np.float64) - cy_ref
+        ref_dcol_2d, ref_drow_2d = np.meshgrid(ref_dcol_1d, ref_drow_1d, indexing="xy")
+
+        # 1. Native reference image from BlotBlob fitted SceneModel
+        ref_img_1d = bb.SceneModel.predict(
+            ref_dcol_2d.ravel(), ref_drow_2d.ravel(), return_uncertainty=False
+        )
+        ref_img_2d = ref_img_1d.reshape(ny, nx)
+
+        # Reference frame uncertainty (median per-pixel error scaled by sqrt(N_ref))
+        ref_frames = in_bounds.copy()
+        if oot_mask is not None:
+            ref_frames &= np.asarray(oot_mask, dtype=bool)
+        n_ref = max(int(np.sum(ref_frames)), 1)
+        pix_mask_3d = self.pixel_mask.reshape((self.nt, ny, nx))
+        valid_errs = np.where(pix_mask_3d[ref_frames], self.flux_err_3d[ref_frames], np.nan)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            med_err_2d = np.nanmedian(valid_errs, axis=0)
+        fallback_err = float(np.nanmedian(med_err_2d))
+        if not np.isfinite(fallback_err) or fallback_err <= 0:
+            fallback_err = 1.0
+        med_err_2d = np.where(np.isfinite(med_err_2d) & (med_err_2d > 0), med_err_2d, fallback_err)
+        ref_err_2d = med_err_2d / np.sqrt(float(n_ref))
+
+        # 2. Source positions relative to aligned target centroid
+        rel_dcol = np.zeros((self.nt, self.nsources), dtype=np.float64)
+        rel_drow = np.zeros((self.nt, self.nsources), dtype=np.float64)
+        for tdx in np.where(in_bounds)[0]:
+            srow, scol = self.pixel_coordinates(frame_index=tdx)
+            corner_row = float(self.row[tdx].min())
+            corner_col = float(self.column[tdx].min())
+            if np.nanmean(srow) >= corner_row:
+                r_src = srow - corner_row
+                c_src = scol - corner_col
+            else:
+                r_src = srow
+                c_src = scol
+            rel_dcol[tdx] = c_src - aligned_col_cut[tdx]
+            rel_drow[tdx] = r_src - aligned_row_cut[tdx]
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            dcol_src = np.nanmedian(rel_dcol[in_bounds], axis=0)
+            drow_src = np.nanmedian(rel_drow[in_bounds], axis=0)
+        dcol_src = np.nan_to_num(dcol_src, nan=0.0)
+        drow_src = np.nan_to_num(drow_src, nan=0.0)
+        dcol_src[target_idx] = 0.0
+        drow_src[target_idx] = 0.0
+
+        # 3. Evaluate native reference PSF scene for all sources
+        ref_scene_models = np.zeros((self.nsources, npix), dtype=np.float64)
+        ref_dcol_flat = ref_dcol_2d.ravel()
+        ref_drow_flat = ref_drow_2d.ravel()
+        for j in range(self.nsources):
+            ref_scene_models[j] = self._evaluate_psf_on_grid(
+                ref_dcol_flat - dcol_src[j],
+                ref_drow_flat - drow_src[j],
+            )
+
+        # 4. One-pass PSF photometry on native reference image
+        ref_valid = np.isfinite(ref_img_1d) & np.isfinite(ref_err_2d.ravel()) & (ref_err_2d.ravel() > 0)
+        if model_bkg and np.any(ref_valid):
+            clipped = sigma_clip(
+                ref_img_1d[ref_valid],
+                sigma=bkg_sigma,
+                maxiters=5,
+                cenfunc="median",
+                stdfunc="mad_std",
+            )
+            unclipped = ~clipped.mask
+            ref_med_bkg = float(
+                np.nanmedian(ref_img_1d[ref_valid][unclipped])
+                if np.any(unclipped)
+                else np.nanmedian(ref_img_1d[ref_valid])
+            )
+            ref_bkg_terms = _make_A_cartesian(
+                x=ref_dcol_flat,
+                y=ref_drow_flat,
+                n_knots=bkg_nknots,
+            ).T
+            n_ref_bkg_terms = ref_bkg_terms.shape[0]
+        else:
+            ref_med_bkg = 0.0
+            ref_bkg_terms = None
+            n_ref_bkg_terms = 0
+
+        target_ref_row = sparse.csr_matrix(ref_scene_models[target_idx : target_idx + 1])
+        bkg_star_indices = ~np.isin(np.arange(self.nsources), [target_idx])
+        if np.any(bkg_star_indices):
+            bkg_star_flux = np.nan_to_num(
+                np.delete(self.source_flux_estimates, target_idx), nan=0.0
+            )
+            bkg_star_ref = ref_scene_models[bkg_star_indices].T.dot(bkg_star_flux)[None, :]
+            ref_model = sparse.vstack([target_ref_row, sparse.csr_matrix(bkg_star_ref)]).tocsr()
+        else:
+            ref_model = target_ref_row
+
+        if ref_bkg_terms is not None:
+            ref_model = sparse.vstack([ref_model, ref_bkg_terms]).tocsr()
+
+        ref_psf_flux = np.nan
+        ref_psf_flux_err = np.nan
+        ref_bkg_2d = np.full((ny, nx), ref_med_bkg, dtype=np.float64)
+        ref_bkg_err_2d = np.zeros((ny, nx), dtype=np.float64)
+        w_bkg_scale = 1.0
+
+        if np.sum(ref_valid) >= 10:
+            try:
+                w_ref, werr_ref = solve_linear_model(
+                    ref_model.T,
+                    y=ref_img_1d - ref_med_bkg,
+                    y_err=ref_err_2d.ravel(),
+                    errors=True,
+                    k=ref_valid,
+                    method=solver_method,
+                )
+                ref_psf_flux = float(w_ref[0])
+                ref_psf_flux_err = float(werr_ref[0])
+                if np.any(bkg_star_indices) and np.isfinite(w_ref[1]) and w_ref[1] > 0:
+                    w_bkg_scale = float(w_ref[1])
+                if ref_bkg_terms is not None:
+                    w_rb = w_ref[-n_ref_bkg_terms:]
+                    werr_rb = werr_ref[-n_ref_bkg_terms:]
+                    bkg_f = ref_bkg_terms.T.dot(w_rb).ravel() + ref_med_bkg
+                    bkg_v = (ref_bkg_terms.power(2)).T.dot(werr_rb**2).ravel()
+                    bkg_v = np.where(np.isfinite(bkg_v) & (bkg_v >= 0), bkg_v, 0.0)
+                    ref_bkg_2d = bkg_f.reshape(ny, nx)
+                    ref_bkg_err_2d = np.sqrt(bkg_v).reshape(ny, nx)
+            except np.linalg.LinAlgError as exc:
+                log.warning(f"Reference frame PSF fit failed: {exc}")
+
+        # 5. Build reference aperture masks on native grid centered at (0, 0)
+        ref_target_psf_1d = ref_scene_models[target_idx]
+        ref_ap_masks: Dict[str, np.ndarray] = {}
+
+        if hasattr(self, "snr_optimal_pixel_count"):
+            n_opt = int(self.snr_optimal_pixel_count[target_idx])
+        else:
+            n_opt = min(npix, 12)
+        n_opt = max(1, min(npix, n_opt))
+        top_idx = np.argpartition(-ref_target_psf_1d, n_opt - 1)[:n_opt]
+        snr_m = np.zeros(npix, dtype=bool)
+        snr_m[top_idx] = True
+        ref_ap_masks["aperture_snr"] = snr_m.reshape(ny, nx)
+
+        if do_isophote:
+            if hasattr(self, "prf_cut"):
+                iso_m = ref_target_psf_1d >= float(self.prf_cut[target_idx])
+            else:
+                iso_m = snr_m.copy()
+            if not np.any(iso_m):
+                iso_m = snr_m.copy()
+            ref_ap_masks["aperture_iso"] = iso_m.reshape(ny, nx)
+
+        for r in radii:
+            r_key = _format_aperture_key(r)
+            circ_m = (np.hypot(ref_dcol_2d, ref_drow_2d) <= float(r))
+            ref_ap_masks[r_key] = circ_m
+
+        # 6. Oversampled grid (K x K subpixels per native pixel) for CROWDSAP and FLFRCSAP
+        k_os = max(int(oversampling), 1)
+        sub_off = (np.arange(k_os, dtype=np.float64) + 0.5) / float(k_os) - 0.5
+        os_dcol_1d = (ref_dcol_1d[:, None] + sub_off[None, :]).ravel()
+        os_drow_1d = (ref_drow_1d[:, None] + sub_off[None, :]).ravel()
+        os_dcol_2d, os_drow_2d = np.meshgrid(os_dcol_1d, os_drow_1d, indexing="xy")
+        os_dcol_flat = os_dcol_2d.ravel()
+        os_drow_flat = os_drow_2d.ravel()
+
+        flux_weights = np.maximum(
+            np.nan_to_num(np.asarray(self.source_flux_estimates, dtype=np.float64), nan=0.0),
+            0.0,
+        )
+        if np.any(bkg_star_indices):
+            flux_weights[bkg_star_indices] *= w_bkg_scale
+        if np.isfinite(ref_psf_flux) and ref_psf_flux > 0:
+            flux_weights[target_idx] = ref_psf_flux
+
+        target_psf_os = (
+            self._evaluate_psf_on_grid(
+                os_dcol_flat - dcol_src[target_idx],
+                os_drow_flat - drow_src[target_idx],
+            )
+            / float(k_os**2)
+        )
+        total_scene_os = target_psf_os * flux_weights[target_idx]
+        for j in range(self.nsources):
+            if j == target_idx or flux_weights[j] <= 0:
+                continue
+            psf_j_os = (
+                self._evaluate_psf_on_grid(
+                    os_dcol_flat - dcol_src[j],
+                    os_drow_flat - drow_src[j],
+                )
+                / float(k_os**2)
+            )
+            total_scene_os += psf_j_os * flux_weights[j]
+
+        target_os_sum = float(np.sum(target_psf_os))
+        ref_flux_sub = ref_img_2d - ref_bkg_2d
+        ref_var_tot = ref_err_2d**2 + ref_bkg_err_2d**2
+
+        apertures_ref: Dict[str, Dict[str, Any]] = {}
+        for ap_key, mask_2d in ref_ap_masks.items():
+            valid_ap_2d = mask_2d & np.isfinite(ref_flux_sub) & np.isfinite(ref_var_tot)
+            npix_ap = int(np.sum(mask_2d))
+            if np.any(valid_ap_2d):
+                ap_flx = float(np.sum(ref_flux_sub[valid_ap_2d]))
+                ap_err = float(np.sqrt(np.sum(ref_var_tot[valid_ap_2d])))
+            else:
+                ap_flx = np.nan
+                ap_err = np.nan
+
+            # Map native boolean mask to K x K oversampled grid
+            mask_os = np.repeat(np.repeat(mask_2d, k_os, axis=0), k_os, axis=1).ravel()
+            if target_os_sum > 0 and np.any(mask_os):
+                flfrcsap_os = float(np.sum(target_psf_os[mask_os]) / target_os_sum)
+            else:
+                flfrcsap_os = 0.0
+
+            target_in_mask_os = float(flux_weights[target_idx] * np.sum(target_psf_os[mask_os]))
+            tot_in_mask_os = float(np.sum(total_scene_os[mask_os]))
+            if tot_in_mask_os > 0 and np.any(mask_os):
+                crowdsap_os = float(np.clip(target_in_mask_os / tot_in_mask_os, 0.0, 1.0))
+            else:
+                crowdsap_os = 1.0
+
+            ap_flx_corr = (
+                float((ap_flx * crowdsap_os) / flfrcsap_os)
+                if np.isfinite(ap_flx) and flfrcsap_os > 0
+                else np.nan
+            )
+            ap_err_corr = (
+                float(ap_err / flfrcsap_os)
+                if np.isfinite(ap_err) and flfrcsap_os > 0
+                else np.nan
+            )
+
+            apertures_ref[ap_key] = {
+                "ref_flux": ap_flx,
+                "ref_flux_err": ap_err,
+                "ref_flux_corr": ap_flx_corr,
+                "ref_flux_err_corr": ap_err_corr,
+                "ref_flfrcsap": flfrcsap_os,
+                "ref_crowdsap": crowdsap_os,
+                "ref_npix": npix_ap,
+            }
+
+        return {
+            "oversampling": k_os,
+            "ref_img": ref_img_2d,
+            "ref_err": ref_err_2d,
+            "ref_psf_flux": ref_psf_flux,
+            "ref_psf_flux_err": ref_psf_flux_err,
+            "apertures": apertures_ref,
+        }
+
+    def _vectorized_sigma_clip_rowwise(
+        self,
+        data: np.ndarray,
+        valid_mask: np.ndarray,
+        sigma: float = 3.0,
+        max_iters: int = 3,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Compute row-wise sigma-clipped median background and MAD-based standard error
+        across `(nt, npix)` frames using vectorized NumPy reductions.
+        """
+        nt = data.shape[0]
+        med_out = np.zeros(nt, dtype=np.float64)
+        med_err_out = np.zeros(nt, dtype=np.float64)
+
+        has_valid = np.any(valid_mask, axis=1)
+        if not np.any(has_valid):
+            return med_out, med_err_out
+
+        work = np.where(valid_mask, data, np.nan)
+        clip_mask = valid_mask.copy()
+        mad_scale = 1.482602218505602
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for _ in range(max_iters):
+                vals = np.where(clip_mask, work, np.nan)
+                med = np.nanmedian(vals, axis=1, keepdims=True)
+                mad = mad_scale * np.nanmedian(np.abs(vals - med), axis=1, keepdims=True)
+                new_clip = valid_mask & (np.abs(work - med) <= sigma * mad)
+                empty_rows = ~np.any(new_clip, axis=1)
+                if np.any(empty_rows):
+                    new_clip[empty_rows] = clip_mask[empty_rows]
+                if np.array_equal(new_clip, clip_mask):
+                    break
+                clip_mask = new_clip
+
+            pts = np.where(clip_mask, work, np.nan)
+            med_final = np.nanmedian(pts, axis=1)
+            mad_final = mad_scale * np.nanmedian(np.abs(pts - med_final[:, None]), axis=1)
+            n_pts = np.maximum(np.sum(clip_mask, axis=1), 1)
+            err_final = mad_final / np.sqrt(n_pts)
+
+        med_out[has_valid] = np.nan_to_num(med_final[has_valid], nan=0.0)
+        med_err_out[has_valid] = np.nan_to_num(err_final[has_valid], nan=0.0)
+        return med_out, med_err_out
+
+    def _run_dia_photometry(
+        self,
+        targets: List[int],
+        target_prf_evals: np.ndarray,
+        targets_nominal_row: np.ndarray,
+        targets_nominal_col: np.ndarray,
+        do_aperture: bool,
+        radii: List[Union[float, int]],
+        model_bkg: bool,
+        bkg_nknots: int,
+        bkg_sigma: float,
+        fit_dia_bkg: bool,
+        solver_method: str,
+        oversampling: int = 6,
+        lambda_smooth: float = 0.1,
+        robust: bool = False,
+        oot_mask: Optional[np.ndarray] = None,
+        use_fitted_offsets: bool = True,
+        do_isophote: bool = False,
+        ap_masks_dict: Optional[Dict[str, np.ndarray]] = None,
+    ) -> None:
+        """
+        Execute Difference Image Analysis (DIA) via `blotblob`, run one-pass reference
+        photometry + oversampled aperture metrics, and extract vectorized DIA PSF &
+        aperture light curves.
+        """
+        if len(targets) == 0:
+            return
+
+        if not hasattr(self, "dia_reference"):
+            self.dia_reference = {}
+
+        npix = int(np.prod(self.image_shape))
+        n_dia_par = 2 if fit_dia_bkg else 1
+
+        for sdx, snum in enumerate(targets):
+            bb, diff_3d, in_bounds, aligned_col_cut, aligned_row_cut = (
+                self._build_blotblob_difference_cube(
+                    target_idx=snum,
+                    oversampling=oversampling,
+                    lambda_smooth=lambda_smooth,
+                    robust=robust,
+                    deg=3,
+                    oot_mask=oot_mask,
+                    use_fitted_offsets=use_fitted_offsets,
+                )
+            )
+            diff_flat = diff_3d.reshape(self.nt, npix)
+            self.diff_flux = diff_flat
+            self.diff_flux_err = self.flux_err
+
+            ref_info = self._evaluate_dia_reference_frame(
+                bb=bb,
+                target_idx=snum,
+                oversampling=oversampling,
+                in_bounds=in_bounds,
+                aligned_col_cut=aligned_col_cut,
+                aligned_row_cut=aligned_row_cut,
+                model_bkg=model_bkg,
+                bkg_nknots=bkg_nknots,
+                bkg_sigma=bkg_sigma,
+                radii=radii,
+                solver_method=solver_method,
+                oot_mask=oot_mask,
+                do_isophote=do_isophote,
+            )
+            self.dia_reference[snum] = ref_info
+
+            # 1. Vectorized DIA PSF Photometry via closed-form 2x2 / 1x1 WLS across all nt frames
+            valid_k = (
+                self.pixel_mask
+                & np.isfinite(diff_flat)
+                & np.isfinite(self.flux_err)
+                & (self.flux_err > 0)
+            )
+            dia_quality = (~valid_k).sum(axis=1).astype(np.float64)
+            n_valid = np.sum(valid_k, axis=1)
+            solve_ok = n_valid >= 10
+
+            if fit_dia_bkg:
+                dia_bkg_med, dia_bkg_med_err = self._vectorized_sigma_clip_rowwise(
+                    data=diff_flat,
+                    valid_mask=valid_k,
+                    sigma=bkg_sigma,
+                    max_iters=3,
+                )
+            else:
+                dia_bkg_med = np.zeros(self.nt, dtype=np.float64)
+                dia_bkg_med_err = np.zeros(self.nt, dtype=np.float64)
+
+            dia_psf_flux = np.full(self.nt, np.nan, dtype=np.float64)
+            dia_psf_flux_err = np.full(self.nt, np.nan, dtype=np.float64)
+            dia_chi2 = np.full(self.nt, np.nan, dtype=np.float64)
+            dia_fit_flags = np.zeros(self.nt, dtype=np.int32)
+            dia_fit_flags[~solve_ok] |= PRFFitFlag.INSUFFICIENT_UNMASKED_PIXELS
+            dia_model_flat = np.full((self.nt, npix), np.nan, dtype=np.float64)
+
+            safe_err2 = np.where(valid_k, self.flux_err ** 2, 1.0)
+            inv_var = np.where(valid_k, 1.0 / safe_err2, 0.0)
+            safe_diff = np.where(valid_k, diff_flat, 0.0)
+            p = target_prf_evals[:, sdx, :]
+
+            S_pp = np.sum(inv_var * p * p, axis=1)
+            b_p = np.sum(inv_var * p * safe_diff, axis=1)
+
+            if fit_dia_bkg:
+                S_p1 = np.sum(inv_var * p, axis=1)
+                S_11 = np.sum(inv_var, axis=1)
+                b_1 = np.sum(inv_var * safe_diff, axis=1)
+                det = S_pp * S_11 - S_p1 * S_p1
+                good = solve_ok & np.isfinite(det) & (det > 0) & np.isfinite(S_11) & (S_11 > 0)
+                if np.any(good):
+                    w0 = (S_11[good] * b_p[good] - S_p1[good] * b_1[good]) / det[good]
+                    w1 = (S_pp[good] * b_1[good] - S_p1[good] * b_p[good]) / det[good]
+                    werr0 = np.sqrt(S_11[good] / det[good])
+                    fitted_d = w0[:, None] * p[good] + w1[:, None]
+                    dia_model_flat[good] = fitted_d
+                    res = safe_diff[good] - fitted_d
+                    dof = np.maximum(n_valid[good] - n_dia_par, 1)
+                    chi2_vals = np.sum(inv_var[good] * (res * res), axis=1) / dof
+            else:
+                good = solve_ok & np.isfinite(S_pp) & (S_pp > 0)
+                if np.any(good):
+                    w0 = b_p[good] / S_pp[good]
+                    werr0 = np.sqrt(1.0 / S_pp[good])
+                    fitted_d = w0[:, None] * p[good]
+                    dia_model_flat[good] = fitted_d
+                    res = safe_diff[good] - fitted_d
+                    dof = np.maximum(n_valid[good] - n_dia_par, 1)
+                    chi2_vals = np.sum(inv_var[good] * (res * res), axis=1) / dof
+
+            self.dia_model_cube = dia_model_flat.reshape((self.nt, *self.image_shape))
+
+            dia_fit_flags[solve_ok & (~good)] |= PRFFitFlag.LINALG_FAILED
+            if np.any(good):
+                dia_psf_flux[good] = w0
+                dia_psf_flux_err[good] = werr0
+                dia_chi2[good] = chi2_vals
+
+                non_finite = (~np.isfinite(w0)) | (~np.isfinite(werr0))
+                good_idx = np.where(good)[0]
+                if np.any(non_finite):
+                    dia_fit_flags[good_idx[non_finite]] |= PRFFitFlag.NON_FINITE_WEIGHTS
+                high_chi2 = chi2_vals > 10.0
+                if np.any(high_chi2):
+                    dia_fit_flags[good_idx[high_chi2]] |= PRFFitFlag.HIGH_CHI2
+
+            ref_psf_val = ref_info.get("ref_psf_flux", np.nan)
+            psf_dia_flux_abs = (
+                dia_psf_flux + float(ref_psf_val)
+                if np.isfinite(ref_psf_val)
+                else dia_psf_flux
+            )
+
+            self.lcs[snum]["psf_dia"] = {
+                "time": self.time,
+                "flux": psf_dia_flux_abs,
+                "flux_err": dia_psf_flux_err,
+                "chi2": dia_chi2,
+                "quality": dia_quality,
+                "drow": self.prf_drow,
+                "dcol": self.prf_dcol,
+                "row": targets_nominal_row[:, sdx],
+                "column": targets_nominal_col[:, sdx],
+                "fit_flag": dia_fit_flags,
+                "ref_flux": ref_psf_val,
+                "ref_flux_err": ref_info["ref_psf_flux_err"],
+                "oversampling": ref_info["oversampling"],
+            }
+
+            # 2. Vectorized DIA Aperture Photometry reusing exact direct aperture masks
+            if do_aperture:
+                ap_names = ["aperture_snr"]
+                if do_isophote:
+                    ap_names.append("aperture_iso")
+                ap_names.extend(_format_aperture_key(r) for r in radii)
+
+                target_masks: Dict[str, np.ndarray] = {}
+                for ap_key in ap_names:
+                    if ap_key not in self.lcs[snum]:
+                        continue
+                    if ap_masks_dict is not None and ap_key in ap_masks_dict:
+                        target_masks[ap_key] = ap_masks_dict[ap_key][:, sdx : sdx + 1, :]
+                    else:
+                        target_masks[ap_key] = np.asarray(
+                            self.lcs[snum][ap_key]["aperture_mask"], dtype=bool
+                        )[:, None, :]
+
+                if target_masks:
+                    diff_sub = diff_flat - dia_bkg_med[:, None]
+                    var_dia = (self.flux_err ** 2) + (dia_bkg_med_err[:, None] ** 2)
+                    dia_ap_res = self._measure_aperture_photometry_vectorized(
+                        ap_masks_dict=target_masks,
+                        targets=[snum],
+                        data_sub=diff_sub,
+                        var_pix=var_dia,
+                        valid_mask=valid_k,
+                        bkg_scalar=dia_bkg_med,
+                        bkg_err_scalar=dia_bkg_med_err,
+                        compute_metrics=False,
+                        compute_centroids=False,
                     )
-                    self.lcs[snum][r_key] = {
-                        "time": self.time,
-                        "flux": cdict["flux"][:, sdx],
-                        "flux_err": cdict["flux_err"][:, sdx],
-                        "flux_corr": c_flux_corr,
-                        "flux_err_corr": c_flux_err_corr,
-                        "flfrcsap": cdict["metrics"][:, sdx, 0],
-                        "crowdsap": cdict["metrics"][:, sdx, 1],
-                        "centroid_x": targets_nominal_col[:, sdx] + cdict["centroid"][:, sdx, 0],
-                        "centroid_y": targets_nominal_row[:, sdx] + cdict["centroid"][:, sdx, 1],
-                        "bkg_flux": cdict["bkg_flux"][:, sdx],
-                        "bkg_flux_err": cdict["bkg_flux_err"][:, sdx],
-                        "aperture_mask": cmasks_arr[:, sdx, :],
-                        "quality": cdict["quality"][:, sdx],
-                    }
+
+                    crowd_dia = np.ones(self.nt, dtype=np.float64)
+                    for ap_key, res_ap in dia_ap_res.items():
+                        direct_ap = self.lcs[snum][ap_key]
+                        ap_flux_dia = res_ap["flux"][:, 0]
+                        ap_err_dia = res_ap["flux_err"][:, 0]
+                        ap_bkg_dia = res_ap["bkg_flux"][:, 0]
+                        ap_bkg_err_dia = res_ap["bkg_flux_err"][:, 0]
+                        ap_qual_dia = res_ap["quality"][:, 0]
+                        masks_flat = target_masks[ap_key][:, 0, :]
+
+                        flfrc_arr = np.asarray(direct_ap["flfrcsap"], dtype=np.float64)
+                        with np.errstate(divide="ignore", invalid="ignore"):
+                            ap_flux_corr_dia = np.where(
+                                flfrc_arr > 0, ap_flux_dia / flfrc_arr, np.nan
+                            )
+                            ap_err_corr_dia = np.where(
+                                flfrc_arr > 0, ap_err_dia / flfrc_arr, np.nan
+                            )
+
+                        ref_ap = ref_info["apertures"].get(ap_key, {})
+                        ref_ap_flux = ref_ap.get("ref_flux", np.nan)
+                        ref_ap_flux_corr = ref_ap.get("ref_flux_corr", np.nan)
+                        ap_flux_dia_abs = (
+                            ap_flux_dia + float(ref_ap_flux)
+                            if np.isfinite(ref_ap_flux)
+                            else ap_flux_dia
+                        )
+                        ap_flux_corr_dia_abs = (
+                            ap_flux_corr_dia + float(ref_ap_flux_corr)
+                            if np.isfinite(ref_ap_flux_corr)
+                            else ap_flux_corr_dia
+                        )
+
+                        self.lcs[snum][f"{ap_key}_dia"] = {
+                            "time": self.time,
+                            "flux": ap_flux_dia_abs,
+                            "flux_err": ap_err_dia,
+                            "flux_corr": ap_flux_corr_dia_abs,
+                            "flux_err_corr": ap_err_corr_dia,
+                            "flfrcsap": flfrc_arr,
+                            "crowdsap": crowd_dia,
+                            "centroid_x": direct_ap["centroid_x"],
+                            "centroid_y": direct_ap["centroid_y"],
+                            "bkg_flux": ap_bkg_dia,
+                            "bkg_flux_err": ap_bkg_err_dia,
+                            "aperture_mask": masks_flat,
+                            "quality": ap_qual_dia,
+                            "ref_flux": ref_ap_flux,
+                            "ref_flux_err": ref_ap.get("ref_flux_err", np.nan),
+                            "ref_flux_corr": ref_ap_flux_corr,
+                            "ref_flfrcsap": ref_ap.get("ref_flfrcsap", np.nan),
+                            "ref_crowdsap": ref_ap.get("ref_crowdsap", np.nan),
+                            "ref_npix": ref_ap.get("ref_npix", 0),
+                            "oversampling": ref_info["oversampling"],
+                        }
 
         return
 
@@ -1888,26 +2793,259 @@ class LCExtractor(Machine):
             aperture_mask=aperture_mask,
         )
 
+    def _build_aperture_masks_batch(
+        self,
+        targets: List[int],
+        target_prf_evals: np.ndarray,
+        targets_cutout_row: np.ndarray,
+        targets_cutout_col: np.ndarray,
+        radii: Sequence[Union[float, int]],
+        primary_aperture_type: str = "snr",
+        do_isophote: bool = False,
+    ) -> Dict[str, np.ndarray]:
+        """
+        Construct `(nt, n_targets, npix)` boolean aperture masks simultaneously across
+        all cadences for SNR-optimal, fixed-radius circular, and optional isophote apertures.
+        """
+        n_targets = len(targets)
+        npix = int(np.prod(self.image_shape))
+        masks: Dict[str, np.ndarray] = {}
+
+        if primary_aperture_type == "circular":
+            primary_r = float(radii[0]) if len(radii) > 0 else 3.0
+        elif primary_aperture_type in ("isophote", "iso"):
+            if not hasattr(self, "prf_cut"):
+                self._compute_aperture_cut()
+            masks["aperture_snr"] = target_prf_evals >= self.prf_cut[None, targets, None]
+        else:
+            if not hasattr(self, "snr_optimal_pixel_count"):
+                self._compute_snr_optimal_pixel_count()
+            snr_masks = np.zeros((self.nt, n_targets, npix), dtype=bool)
+            for sdx, snum in enumerate(targets):
+                n_opt = max(1, min(npix, int(self.snr_optimal_pixel_count[snum])))
+                if n_opt >= npix:
+                    snr_masks[:, sdx, :] = True
+                else:
+                    top_idx = np.argpartition(
+                        -target_prf_evals[:, sdx, :], n_opt - 1, axis=1
+                    )[:, :n_opt]
+                    np.put_along_axis(snr_masks[:, sdx, :], top_idx, True, axis=1)
+            masks["aperture_snr"] = snr_masks
+
+        if do_isophote:
+            if not hasattr(self, "prf_cut"):
+                self._compute_aperture_cut()
+            masks["aperture_iso"] = target_prf_evals >= self.prf_cut[None, targets, None]
+
+        if len(radii) > 0 or primary_aperture_type == "circular":
+            col_cutout = self.column - np.min(self.column, axis=1, keepdims=True)
+            row_cutout = self.row - np.min(self.row, axis=1, keepdims=True)
+            dx = col_cutout[:, None, :] - targets_cutout_col[..., None]
+            dy = row_cutout[:, None, :] - targets_cutout_row[..., None]
+            dist = np.hypot(dx, dy)
+            if primary_aperture_type == "circular":
+                masks["aperture_snr"] = dist <= primary_r
+            for r in radii:
+                masks[_format_aperture_key(r)] = dist <= float(r)
+
+        return masks
+
+    def _measure_aperture_photometry_vectorized(
+        self,
+        ap_masks_dict: Dict[str, np.ndarray],
+        targets: List[int],
+        data_sub: np.ndarray,
+        var_pix: np.ndarray,
+        valid_mask: Optional[np.ndarray] = None,
+        bkg_pix: Optional[np.ndarray] = None,
+        bkg_var: Optional[np.ndarray] = None,
+        bkg_scalar: Optional[np.ndarray] = None,
+        bkg_err_scalar: Optional[np.ndarray] = None,
+        target_prf_evals: Optional[np.ndarray] = None,
+        weighted_scene_flux: Optional[np.ndarray] = None,
+        targets_nominal_row: Optional[np.ndarray] = None,
+        targets_nominal_col: Optional[np.ndarray] = None,
+        compute_metrics: bool = True,
+        compute_centroids: bool = True,
+    ) -> Dict[str, Dict[str, np.ndarray]]:
+        """
+        Measure vectorized aperture fluxes, uncertainties, backgrounds, completeness/crowding
+        metrics, centroids, and bad-pixel quality counts across all cadences without Python loops.
+        """
+        results: Dict[str, Dict[str, np.ndarray]] = {}
+        n_targets = len(targets)
+        if n_targets == 0:
+            return results
+
+        if valid_mask is not None:
+            safe_data = np.where(valid_mask, data_sub, 0.0)
+            safe_var = np.where(valid_mask, var_pix, 0.0)
+            bad_pix = (~valid_mask).astype(np.float64)
+        else:
+            safe_data = data_sub
+            safe_var = var_pix
+            bad_pix = np.zeros_like(data_sub, dtype=np.float64)
+
+        if compute_metrics:
+            if target_prf_evals is None or weighted_scene_flux is None:
+                raise ValueError("target_prf_evals and weighted_scene_flux required for metrics.")
+            target_tot = np.sum(target_prf_evals, axis=-1)
+            if hasattr(self, "source_flux_estimates") and self.source_flux_estimates is not None:
+                flux_w = np.maximum(np.asarray(self.source_flux_estimates, dtype=np.float64), 0.0)
+                target_weight = flux_w[targets]
+            else:
+                target_weight = np.ones(n_targets, dtype=np.float64)
+
+        if compute_centroids:
+            w_pos = np.clip(safe_data, 0.0, None)
+
+        for ap_key, mask_arr in ap_masks_dict.items():
+            eff_mask = (mask_arr & valid_mask[:, None, :]) if valid_mask is not None else mask_arr
+            m_val = eff_mask.astype(np.float64)
+
+            ap_flux = np.einsum("tsp,tp->ts", m_val, safe_data)
+            ap_err = np.sqrt(np.einsum("tsp,tp->ts", m_val, safe_var))
+            ap_qual = np.einsum("tsp,tp->ts", mask_arr.astype(np.float64), bad_pix)
+
+            n_ap = m_val.sum(axis=-1)
+            if bkg_scalar is not None:
+                ap_bkg = n_ap * bkg_scalar[:, None]
+                ap_bkg_err = (
+                    np.sqrt(n_ap) * bkg_err_scalar[:, None]
+                    if bkg_err_scalar is not None
+                    else np.zeros((self.nt, n_targets), dtype=np.float64)
+                )
+            elif bkg_pix is not None:
+                safe_bkg = np.where(valid_mask, bkg_pix, 0.0) if valid_mask is not None else bkg_pix
+                ap_bkg = np.einsum("tsp,tp->ts", m_val, safe_bkg)
+                if bkg_var is not None:
+                    safe_bvar = np.where(valid_mask, bkg_var, 0.0) if valid_mask is not None else bkg_var
+                    ap_bkg_err = np.sqrt(np.einsum("tsp,tp->ts", m_val, safe_bvar))
+                else:
+                    ap_bkg_err = np.zeros((self.nt, n_targets), dtype=np.float64)
+            else:
+                ap_bkg = np.zeros((self.nt, n_targets), dtype=np.float64)
+                ap_bkg_err = np.zeros((self.nt, n_targets), dtype=np.float64)
+
+            if bkg_scalar is not None:
+                no_pix = n_ap == 0
+                if np.any(no_pix):
+                    ap_flux[no_pix] = np.nan
+                    ap_err[no_pix] = np.nan
+                    ap_bkg[no_pix] = np.nan
+                    ap_bkg_err[no_pix] = np.nan
+
+            out_entry: Dict[str, np.ndarray] = {
+                "flux": ap_flux,
+                "flux_err": ap_err,
+                "bkg_flux": ap_bkg,
+                "bkg_flux_err": ap_bkg_err,
+                "quality": ap_qual,
+            }
+
+            if compute_metrics:
+                target_in_mask = np.einsum("tsp,tsp->ts", m_val, target_prf_evals)
+                flf = np.zeros_like(target_in_mask)
+                np.divide(target_in_mask, target_tot, out=flf, where=target_tot > 0)
+
+                crw_num = target_in_mask * target_weight[None, :]
+                crw_den = np.einsum("tsp,tp->ts", m_val, weighted_scene_flux)
+                crw = np.ones_like(crw_num)
+                np.divide(crw_num, crw_den, out=crw, where=crw_den > 0)
+                crw = np.clip(crw, 0.0, 1.0)
+                out_entry["flfrcsap"] = flf
+                out_entry["crowdsap"] = crw
+
+            if compute_centroids:
+                w_pix = m_val * w_pos[:, None, :]
+                w_sum = w_pix.sum(axis=-1)
+                valid_w = w_sum > 0
+                unweighted = (~valid_w) & (n_ap > 0)
+
+                cx_off = np.full((self.nt, n_targets), np.nan, dtype=np.float64)
+                cy_off = np.full((self.nt, n_targets), np.nan, dtype=np.float64)
+                w_col = np.einsum("tsp,tp->ts", w_pix, self.column)
+                w_row = np.einsum("tsp,tp->ts", w_pix, self.row)
+                u_col = np.einsum("tsp,tp->ts", m_val, self.column)
+                u_row = np.einsum("tsp,tp->ts", m_val, self.row)
+
+                if np.any(valid_w):
+                    cx_off[valid_w] = (w_col[valid_w] / w_sum[valid_w]) - targets_nominal_col[valid_w]
+                    cy_off[valid_w] = (w_row[valid_w] / w_sum[valid_w]) - targets_nominal_row[valid_w]
+                if np.any(unweighted):
+                    cx_off[unweighted] = (
+                        (u_col[unweighted] / n_ap[unweighted]) - targets_nominal_col[unweighted]
+                    )
+                    cy_off[unweighted] = (
+                        (u_row[unweighted] / n_ap[unweighted]) - targets_nominal_row[unweighted]
+                    )
+                out_entry["dcol_centroid"] = cx_off
+                out_entry["drow_centroid"] = cy_off
+
+            results[ap_key] = out_entry
+
+        return results
+
+    def _populate_aperture_lcs(
+        self,
+        targets: List[int],
+        ap_results: Dict[str, Dict[str, np.ndarray]],
+        ap_masks_dict: Dict[str, np.ndarray],
+        targets_nominal_row: np.ndarray,
+        targets_nominal_col: np.ndarray,
+    ) -> None:
+        """Apply flux corrections and store vectorized direct aperture results on `self.lcs`."""
+        if not hasattr(self, "lcs"):
+            self.lcs = {}
+        for sdx, snum in enumerate(targets):
+            if snum not in self.lcs:
+                self.lcs[snum] = {}
+            for ap_key, res_ap in ap_results.items():
+                flux_corr, flux_err_corr = correct_aperture_flux(
+                    flux=res_ap["flux"][:, sdx],
+                    flux_err=res_ap["flux_err"][:, sdx],
+                    flfrcsap=res_ap["flfrcsap"][:, sdx],
+                    crowdsap=res_ap["crowdsap"][:, sdx],
+                )
+                self.lcs[snum][ap_key] = {
+                    "time": self.time,
+                    "flux": res_ap["flux"][:, sdx],
+                    "flux_err": res_ap["flux_err"][:, sdx],
+                    "flux_corr": flux_corr,
+                    "flux_err_corr": flux_err_corr,
+                    "flfrcsap": res_ap["flfrcsap"][:, sdx],
+                    "crowdsap": res_ap["crowdsap"][:, sdx],
+                    "centroid_x": targets_nominal_col[:, sdx] + res_ap["dcol_centroid"][:, sdx],
+                    "centroid_y": targets_nominal_row[:, sdx] + res_ap["drow_centroid"][:, sdx],
+                    "bkg_flux": res_ap["bkg_flux"][:, sdx],
+                    "bkg_flux_err": res_ap["bkg_flux_err"][:, sdx],
+                    "aperture_mask": ap_masks_dict[ap_key][:, sdx, :],
+                    "quality": res_ap["quality"][:, sdx],
+                }
+
     def do_aperture_photometry(
         self,
         targets: List[int] = [],
         aperture_radius: Union[float, int, Sequence[Union[float, int]]] = 3,
         aperture_type: str = "snr",
+        do_isophote: bool = False,
     ) -> None:
         """
-        Performs aperture photometry for the given targets in the image.
+        Performs vectorized aperture photometry for the given targets across all cadences.
 
         Parameters
         ----------
         targets : list of int, optional
-            List of target names to fit PRF photometry for. If None, all sources in
-            the image will be used.
+            List of target indices to extract aperture photometry for. If None or empty,
+            all sources in the scene will be used.
         aperture_radius : float, int, or sequence of numbers, optional
             Radius or list of radii for circular aperture photometry in pixels.
             Default is 3.
         aperture_type : str, optional
-            Default aperture method: 'snr' (optimal SNR aperture) or 'isophote'.
+            Default primary aperture method: 'snr' (optimal SNR aperture) or 'isophote'.
             Default is 'snr'.
+        do_isophote : bool, optional
+            Whether to also compute `aperture_iso`. Default is False.
         """
         if targets is None or len(targets) == 0:
             targets = list(range(len(self.sources)))
@@ -1922,45 +3060,23 @@ class LCExtractor(Machine):
                 f"`aperture_radius` must be a float, int, or list of numbers, got {type(aperture_radius)}"
             )
 
+        self.precompute_pixel_coordinates()
         self.draw_scene(frame_index=0)
-        self._compute_aperture_cut()
+        if do_isophote or aperture_type in ("isophote", "iso"):
+            self._compute_aperture_cut()
         self._compute_snr_optimal_pixel_count()
 
         targets_nominal_row = np.zeros((self.nt, n_targets), dtype=np.float64)
         targets_nominal_col = np.zeros((self.nt, n_targets), dtype=np.float64)
-
-        snr_ap_flux = np.zeros((self.nt, n_targets))
-        snr_ap_flux_err = np.zeros((self.nt, n_targets))
-        snr_ap_metrics = np.zeros((self.nt, n_targets, 2))
-        snr_centroid = np.zeros((self.nt, n_targets, 2))
-        snr_bkg_flux = np.zeros((self.nt, n_targets))
-        snr_bkg_flux_err = np.zeros((self.nt, n_targets))
-        snr_ap_quality = np.zeros((self.nt, n_targets))
-        snr_masks = []
-
-        iso_ap_flux = np.zeros((self.nt, n_targets))
-        iso_ap_flux_err = np.zeros((self.nt, n_targets))
-        iso_ap_metrics = np.zeros((self.nt, n_targets, 2))
-        iso_centroid = np.zeros((self.nt, n_targets, 2))
-        iso_bkg_flux = np.zeros((self.nt, n_targets))
-        iso_bkg_flux_err = np.zeros((self.nt, n_targets))
-        iso_ap_quality = np.zeros((self.nt, n_targets))
-        iso_masks = []
-
-        circ_data = {}
-        for r in radii:
-            r_key = _format_aperture_key(r)
-            circ_data[r_key] = {
-                "radius": float(r),
-                "flux": np.zeros((self.nt, n_targets)),
-                "flux_err": np.zeros((self.nt, n_targets)),
-                "metrics": np.zeros((self.nt, n_targets, 2)),
-                "centroid": np.zeros((self.nt, n_targets, 2)),
-                "bkg_flux": np.zeros((self.nt, n_targets)),
-                "bkg_flux_err": np.zeros((self.nt, n_targets)),
-                "quality": np.zeros((self.nt, n_targets)),
-                "masks": [],
-            }
+        targets_cutout_row = np.zeros((self.nt, n_targets), dtype=np.float64)
+        targets_cutout_col = np.zeros((self.nt, n_targets), dtype=np.float64)
+        target_prf_evals = np.zeros((self.nt, n_targets, self.npixels), dtype=np.float64)
+        weighted_scene_flux = np.zeros((self.nt, self.npixels), dtype=np.float64)
+        flux_weights = (
+            np.maximum(np.asarray(self.source_flux_estimates, dtype=np.float64), 0.0)
+            if hasattr(self, "source_flux_estimates") and self.source_flux_estimates is not None
+            else None
+        )
 
         for tdx in tqdm(
             range(self.nt),
@@ -1968,7 +3084,6 @@ class LCExtractor(Machine):
             total=self.nt,
             disable=self.quiet,
         ):
-            # Record nominal positions of targets for this frame in original image pixel grid
             srow_nom, scol_nom = self.pixel_coordinates(frame_index=tdx)
             corner_row = self.row[tdx].min()
             corner_col = self.column[tdx].min()
@@ -1980,131 +3095,59 @@ class LCExtractor(Machine):
                 col_orig = scol_nom
             targets_nominal_row[tdx, :] = row_orig[targets]
             targets_nominal_col[tdx, :] = col_orig[targets]
+            targets_cutout_row[tdx, :] = row_orig[targets] - corner_row
+            targets_cutout_col[tdx, :] = col_orig[targets] - corner_col
 
-            # update mean model due to pixel grid
             self.draw_scene(frame_index=tdx)
-
-            # 1. Optimal SNR aperture
-            ap_flux, snr_mask = self._single_frame_aperture_photometry(
-                frame_index=tdx, targets=targets, aperture_type=aperture_type
-            )
-            snr_ap_flux[tdx] = ap_flux[:, 0]
-            snr_ap_flux_err[tdx] = ap_flux[:, 1]
-            snr_ap_metrics[tdx] = ap_flux[:, 2:4]
-            snr_centroid[tdx] = ap_flux[:, 4:6]
-            snr_bkg_flux[tdx] = ap_flux[:, 6]
-            snr_bkg_flux_err[tdx] = ap_flux[:, 7]
-            snr_ap_quality[tdx] = ap_flux[:, 8]
-            snr_masks.append(snr_mask)
-
-            # 2. Isophote aperture (uses self.prf_cut)
-            iso_flux, iso_mask = self._single_frame_aperture_photometry(
-                frame_index=tdx, targets=targets, aperture_type="iso"
-            )
-            iso_ap_flux[tdx] = iso_flux[:, 0]
-            iso_ap_flux_err[tdx] = iso_flux[:, 1]
-            iso_ap_metrics[tdx] = iso_flux[:, 2:4]
-            iso_centroid[tdx] = iso_flux[:, 4:6]
-            iso_bkg_flux[tdx] = iso_flux[:, 6]
-            iso_bkg_flux_err[tdx] = iso_flux[:, 7]
-            iso_ap_quality[tdx] = iso_flux[:, 8]
-            iso_masks.append(iso_mask)
-
-            # 3. Circular apertures
-            for r_key, cdict in circ_data.items():
-                c_flux, c_mask = self._single_frame_aperture_photometry(
-                    frame_index=tdx,
-                    targets=targets,
-                    aperture_type="circular",
-                    radius=cdict["radius"],
+            mean_model = getattr(self, "scene_model_sparse", sparse.csr_matrix(self.scene_model))
+            if n_targets > 0:
+                target_prf_evals[tdx] = (
+                    mean_model[targets].toarray()
+                    if sparse.issparse(mean_model)
+                    else np.asarray(mean_model[targets], dtype=np.float64)
                 )
-                cdict["flux"][tdx] = c_flux[:, 0]
-                cdict["flux_err"][tdx] = c_flux[:, 1]
-                cdict["metrics"][tdx] = c_flux[:, 2:4]
-                cdict["centroid"][tdx] = c_flux[:, 4:6]
-                cdict["bkg_flux"][tdx] = c_flux[:, 6]
-                cdict["bkg_flux_err"][tdx] = c_flux[:, 7]
-                cdict["quality"][tdx] = c_flux[:, 8]
-                cdict["masks"].append(c_mask)
+            if flux_weights is not None:
+                weighted_scene_flux[tdx] = np.asarray(mean_model.T.dot(flux_weights)).ravel()
+            else:
+                weighted_scene_flux[tdx] = np.asarray(mean_model.sum(axis=0)).ravel()
 
-        snr_masks_arr = np.array(snr_masks)
-        iso_masks_arr = np.array(iso_masks)
-        self.aperture_masks = snr_masks_arr
+        ap_masks_dict = self._build_aperture_masks_batch(
+            targets=targets,
+            target_prf_evals=target_prf_evals,
+            targets_cutout_row=targets_cutout_row,
+            targets_cutout_col=targets_cutout_col,
+            radii=radii,
+            primary_aperture_type=aperture_type,
+            do_isophote=do_isophote,
+        )
+        self.aperture_masks = ap_masks_dict.get("aperture_snr")
 
-        if not hasattr(self, "lcs"):
-            self.lcs = {}
-        for sdx, snum in enumerate(targets):
-            if snum not in self.lcs.keys():
-                self.lcs[snum] = {}
-            snr_flux_corr, snr_flux_err_corr = correct_aperture_flux(
-                flux=snr_ap_flux[:, sdx],
-                flux_err=snr_ap_flux_err[:, sdx],
-                flfrcsap=snr_ap_metrics[:, sdx, 0],
-                crowdsap=snr_ap_metrics[:, sdx, 1],
-            )
-            snr_dict = {
-                "time": self.time,
-                "flux": snr_ap_flux[:, sdx],
-                "flux_err": snr_ap_flux_err[:, sdx],
-                "flux_corr": snr_flux_corr,
-                "flux_err_corr": snr_flux_err_corr,
-                "flfrcsap": snr_ap_metrics[:, sdx, 0],
-                "crowdsap": snr_ap_metrics[:, sdx, 1],
-                "centroid_x": targets_nominal_col[:, sdx] + snr_centroid[:, sdx, 0],
-                "centroid_y": targets_nominal_row[:, sdx] + snr_centroid[:, sdx, 1],
-                "bkg_flux": snr_bkg_flux[:, sdx],
-                "bkg_flux_err": snr_bkg_flux_err[:, sdx],
-                "aperture_mask": snr_masks_arr[:, sdx, :],
-                "quality": snr_ap_quality[:, sdx],
-            }
-            iso_flux_corr, iso_flux_err_corr = correct_aperture_flux(
-                flux=iso_ap_flux[:, sdx],
-                flux_err=iso_ap_flux_err[:, sdx],
-                flfrcsap=iso_ap_metrics[:, sdx, 0],
-                crowdsap=iso_ap_metrics[:, sdx, 1],
-            )
-            iso_dict = {
-                "time": self.time,
-                "flux": iso_ap_flux[:, sdx],
-                "flux_err": iso_ap_flux_err[:, sdx],
-                "flux_corr": iso_flux_corr,
-                "flux_err_corr": iso_flux_err_corr,
-                "flfrcsap": iso_ap_metrics[:, sdx, 0],
-                "crowdsap": iso_ap_metrics[:, sdx, 1],
-                "centroid_x": targets_nominal_col[:, sdx] + iso_centroid[:, sdx, 0],
-                "centroid_y": targets_nominal_row[:, sdx] + iso_centroid[:, sdx, 1],
-                "bkg_flux": iso_bkg_flux[:, sdx],
-                "bkg_flux_err": iso_bkg_flux_err[:, sdx],
-                "aperture_mask": iso_masks_arr[:, sdx, :],
-                "quality": iso_ap_quality[:, sdx],
-            }
-            self.lcs[snum]["aperture_snr"] = snr_dict
-            self.lcs[snum]["aperture_iso"] = iso_dict
-
-            for r_key, cdict in circ_data.items():
-                cmasks_arr = np.array(cdict["masks"])
-                c_flux_corr, c_flux_err_corr = correct_aperture_flux(
-                    flux=cdict["flux"][:, sdx],
-                    flux_err=cdict["flux_err"][:, sdx],
-                    flfrcsap=cdict["metrics"][:, sdx, 0],
-                    crowdsap=cdict["metrics"][:, sdx, 1],
-                )
-                self.lcs[snum][r_key] = {
-                    "time": self.time,
-                    "flux": cdict["flux"][:, sdx],
-                    "flux_err": cdict["flux_err"][:, sdx],
-                    "flux_corr": c_flux_corr,
-                    "flux_err_corr": c_flux_err_corr,
-                    "flfrcsap": cdict["metrics"][:, sdx, 0],
-                    "crowdsap": cdict["metrics"][:, sdx, 1],
-                    "centroid_x": targets_nominal_col[:, sdx] + cdict["centroid"][:, sdx, 0],
-                    "centroid_y": targets_nominal_row[:, sdx] + cdict["centroid"][:, sdx, 1],
-                    "bkg_flux": cdict["bkg_flux"][:, sdx],
-                    "bkg_flux_err": cdict["bkg_flux_err"][:, sdx],
-                    "aperture_mask": cmasks_arr[:, sdx, :],
-                    "quality": cdict["quality"][:, sdx],
-                }
-
+        has_bkg = hasattr(self, "bkg_flux") and self.bkg_flux is not None
+        has_bkg_err = hasattr(self, "bkg_flux_err") and self.bkg_flux_err is not None
+        ap_results = self._measure_aperture_photometry_vectorized(
+            ap_masks_dict=ap_masks_dict,
+            targets=targets,
+            data_sub=(self.flux - self.bkg_flux) if has_bkg else self.flux,
+            var_pix=(
+                (self.flux_err ** 2) + (self.bkg_flux_err ** 2)
+                if has_bkg_err
+                else (self.flux_err ** 2)
+            ),
+            valid_mask=self.pixel_mask if hasattr(self, "pixel_mask") else None,
+            bkg_pix=self.bkg_flux if has_bkg else None,
+            bkg_var=(self.bkg_flux_err ** 2) if has_bkg_err else None,
+            target_prf_evals=target_prf_evals,
+            weighted_scene_flux=weighted_scene_flux,
+            targets_nominal_row=targets_nominal_row,
+            targets_nominal_col=targets_nominal_col,
+        )
+        self._populate_aperture_lcs(
+            targets=targets,
+            ap_results=ap_results,
+            ap_masks_dict=ap_masks_dict,
+            targets_nominal_row=targets_nominal_row,
+            targets_nominal_col=targets_nominal_col,
+        )
         return
     
 

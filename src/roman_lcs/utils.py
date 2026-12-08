@@ -13,6 +13,7 @@ import numpy.typing as npt
 import pandas as pd
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
+from astropy.time import Time
 from astropy.visualization import simple_norm
 from matplotlib import animation, colors, patches
 from patsy import dmatrix
@@ -338,14 +339,47 @@ def solve_linear_model(
             return w, w_err
         return w
 
+    return solve_normal_equations(
+        sigma_w_inv=sigma_w_inv,
+        rhs=B,
+        errors=errors,
+        method=method,
+    )
+
+
+def solve_normal_equations(
+    sigma_w_inv: np.ndarray,
+    rhs: np.ndarray,
+    errors: bool = False,
+    method: str = "cholesky",
+) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
+    """
+    Solve the symmetric normal-equation system ``sigma_w_inv @ w = rhs``.
+
+    Parameters
+    ----------
+    sigma_w_inv : np.ndarray
+        Symmetric information / Gram matrix of shape ``(n_basis, n_basis)``.
+    rhs : np.ndarray
+        Right-hand side vector of shape ``(n_basis,)``.
+    errors : bool, optional
+        If True, also return standard error estimates ``sqrt(diag(inv(sigma_w_inv)))``.
+    method : str, optional
+        Linear solver method: ``'cholesky'`` (default, with automatic LU fallback
+        on non-positive-definite matrices) or ``'lu'``.
+
+    Returns
+    -------
+    w : np.ndarray
+        Best-fit weights of shape ``(n_basis,)``.
+    w_err : np.ndarray, optional
+        1-sigma uncertainties returned when ``errors=True``.
+    """
     if method == "cholesky":
         try:
             c, low = scipy_linalg.cho_factor(sigma_w_inv, lower=True, check_finite=False)
-            w = scipy_linalg.cho_solve((c, low), B, check_finite=False)
+            w = scipy_linalg.cho_solve((c, low), rhs, check_finite=False)
             if errors is True:
-                # Diagonal of inv(sigma_w_inv) = (L L^T)^-1 = L^-T L^-1
-                # L_inv = solve_triangular(c, I, lower=True)
-                # diag = sum(L_inv**2, axis=0)
                 n_dim = sigma_w_inv.shape[0]
                 L_inv = scipy_linalg.solve_triangular(
                     c, np.eye(n_dim), lower=True, check_finite=False
@@ -355,20 +389,161 @@ def solve_linear_model(
                 return w, w_err
             return w
         except (scipy_linalg.LinAlgError, np.linalg.LinAlgError, ValueError):
-            # Gracefully fall back to LU if matrix is non-positive-definite
-            w = np.linalg.solve(sigma_w_inv, B)
+            w = np.linalg.solve(sigma_w_inv, rhs)
             if errors is True:
-                w_err = np.linalg.inv(sigma_w_inv).diagonal() ** 0.5
+                diag_var = np.linalg.inv(sigma_w_inv).diagonal()
+                w_err = np.sqrt(np.maximum(diag_var, 0.0))
                 return w, w_err
             return w
     elif method == "lu":
-        w = np.linalg.solve(sigma_w_inv, B)
+        w = np.linalg.solve(sigma_w_inv, rhs)
         if errors is True:
-            w_err = np.linalg.inv(sigma_w_inv).diagonal() ** 0.5
+            diag_var = np.linalg.inv(sigma_w_inv).diagonal()
+            w_err = np.sqrt(np.maximum(diag_var, 0.0))
             return w, w_err
         return w
     else:
         raise ValueError(f"Unknown solver method '{method}', expected 'cholesky' or 'lu'")
+
+
+def solve_dense_linear_model(
+    A: npt.ArrayLike,
+    y: npt.ArrayLike,
+    y_err: Optional[npt.ArrayLike] = None,
+    inv_var: Optional[npt.ArrayLike] = None,
+    prior_mu: Optional[float] = None,
+    prior_sigma: Optional[float] = None,
+    k: Optional[npt.ArrayLike] = None,
+    errors: bool = False,
+    method: str = "cholesky",
+) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
+    """
+    Fast BLAS dense weighted least-squares solver matching :func:`solve_linear_model`.
+
+    Uses dense matrix multiplication (``dgemm``) rather than sparse indexing/CSR
+    products, making it substantially faster on compact cutout design matrices.
+
+    Parameters
+    ----------
+    A : array_like
+        Dense design matrix of shape ``(n_observations, n_basis)``.
+    y : array_like
+        Observations vector of shape ``(n_observations,)``.
+    y_err : array_like, optional
+        1-sigma observation uncertainties of shape ``(n_observations,)``.
+        Ignored if ``inv_var`` is provided.
+    inv_var : array_like, optional
+        Precomputed inverse variance weights ``(1 / y_err**2)`` masked to 0 on
+        excluded observations, shape ``(n_observations,)``.
+    prior_mu : float, optional
+        Gaussian prior mean applied identically across weights.
+    prior_sigma : float, optional
+        Gaussian prior standard deviation.
+    k : array_like of bool, optional
+        Boolean observation mask of shape ``(n_observations,)``.
+    errors : bool, optional
+        Whether to return parameter uncertainties alongside weights.
+    method : str, optional
+        ``'cholesky'`` (default) or ``'lu'``.
+
+    Returns
+    -------
+    w : np.ndarray
+        Fitted parameter weights of shape ``(n_basis,)``.
+    w_err : np.ndarray, optional
+        Parameter 1-sigma uncertainties when ``errors=True``.
+    """
+    A_arr = np.asarray(A, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=np.float64)
+
+    if k is not None:
+        mask = np.asarray(k, dtype=bool)
+        A_arr = A_arr[mask]
+        y_arr = y_arr[mask]
+        if inv_var is not None:
+            w_obs = np.asarray(inv_var, dtype=np.float64)[mask]
+        elif y_err is not None:
+            y_err_k = np.asarray(y_err, dtype=np.float64)[mask]
+            w_obs = 1.0 / (y_err_k**2)
+        else:
+            w_obs = None
+    else:
+        if inv_var is not None:
+            w_obs = np.asarray(inv_var, dtype=np.float64)
+        elif y_err is not None:
+            w_obs = 1.0 / (np.asarray(y_err, dtype=np.float64) ** 2)
+        else:
+            w_obs = None
+
+    A_T = A_arr.T
+    if w_obs is not None:
+        Aw = A_T * w_obs[None, :]
+        sigma_w_inv = Aw @ A_arr
+        rhs = Aw @ y_arr
+    else:
+        sigma_w_inv = A_T @ A_arr
+        rhs = A_T @ y_arr
+
+    if prior_mu is not None and prior_sigma is not None:
+        inv_p2 = 1.0 / (float(prior_sigma) ** 2)
+        sigma_w_inv = sigma_w_inv.copy()
+        sigma_w_inv[np.diag_indices_from(sigma_w_inv)] += inv_p2
+        rhs = rhs + float(prior_mu) * inv_p2
+
+    return solve_normal_equations(
+        sigma_w_inv=sigma_w_inv,
+        rhs=rhs,
+        errors=errors,
+        method=method,
+    )
+
+
+def solve_dense_linear_model_blocked(
+    A_var_T: np.ndarray,
+    y_safe: np.ndarray,
+    inv_var: np.ndarray,
+    B_T: Optional[np.ndarray] = None,
+    B_gram: Optional[np.ndarray] = None,
+    B_rhs: Optional[np.ndarray] = None,
+    errors: bool = True,
+    method: str = "cholesky",
+) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
+    """
+    Solve weighted least squares for a composite basis ``[A_var; B]^T w = y``, reusing
+    a precomputed Gram block ``B_gram = (B_T * inv_var) @ B_T.T`` and ``B_rhs`` for
+    invariant basis rows (such as frame-constant background spline knots).
+
+    All inputs are assumed already sanitized (``inv_var == 0`` and ``y_safe == 0``
+    on masked-out pixels) to avoid per-iteration boolean slicing allocations.
+    """
+    Aw_var = A_var_T * inv_var[None, :]
+    G_aa = Aw_var @ A_var_T.T
+    rhs_a = Aw_var @ y_safe
+
+    if B_T is not None and B_T.shape[0] > 0:
+        if B_gram is None or B_rhs is None:
+            Bw = B_T * inv_var[None, :]
+            B_gram = Bw @ B_T.T
+            B_rhs = Bw @ y_safe
+        G_ab = Aw_var @ B_T.T
+        n_a = G_aa.shape[0]
+        n_b = B_gram.shape[0]
+        sigma_w_inv = np.empty((n_a + n_b, n_a + n_b), dtype=np.float64)
+        sigma_w_inv[:n_a, :n_a] = G_aa
+        sigma_w_inv[:n_a, n_a:] = G_ab
+        sigma_w_inv[n_a:, :n_a] = G_ab.T
+        sigma_w_inv[n_a:, n_a:] = B_gram
+        rhs = np.concatenate([rhs_a, B_rhs])
+    else:
+        sigma_w_inv = G_aa
+        rhs = rhs_a
+
+    return solve_normal_equations(
+        sigma_w_inv=sigma_w_inv,
+        rhs=rhs,
+        errors=errors,
+        method=method,
+    )
 
 
 def sparse_lessthan(
@@ -1085,7 +1260,7 @@ def plot_img_aperture(
         extent=extent,
     )
     if cbar:
-        plt.colorbar(im, location="right", shrink=0.8, label="Flux [DN/s]")
+        plt.colorbar(im, ax=ax, location="right", shrink=0.8, label="Flux [DN/s]")
     if marker is not None:
         ax.scatter(marker[1], marker[0], marker="x", c="deeppink", alpha=1, s=50)
 
@@ -1410,6 +1585,74 @@ def convert_abmag_to_l2_flux(
     )
 
 
+def convert_instmag_to_l2_flux(
+    inst_mag: Union[float, np.ndarray],
+    inst_mag_err: Optional[Union[float, np.ndarray]] = None,
+    zeropoint_ab: Optional[float] = None,
+    meta: Optional[Union[Dict[str, Any], Any]] = None,
+    conversion_megajanskys: Optional[float] = None,
+    pixelarea_steradians: Optional[float] = None,
+    flux_scale: float = 1.0,
+) -> Union[
+    Union[float, np.ndarray], Tuple[Union[float, np.ndarray], Union[float, np.ndarray]]
+]:
+    """
+    Convert Roman instrumental magnitude(s) (e.g. from ``MATCHUP.MASTER.XYM``)
+    to L2 calibrated image flux units (DN/s).
+
+    Parameters
+    ----------
+    inst_mag : float or array-like
+        Instrumental magnitude value(s) (e.g. ``-2.5 * log10(flux_rate)``).
+    inst_mag_err : float or array-like, optional
+        Uncertainty on the instrumental magnitude.
+    zeropoint_ab : float, optional
+        Optional offset ``m_AB = inst_mag + zeropoint_ab``; when supplied, delegates
+        to :func:`convert_abmag_to_l2_flux` using ``meta`` calibration.
+    meta : dict, astropy.table.Table, or asdf.AsdfFile, optional
+        Metadata container holding Roman photometry attributes (used when ``zeropoint_ab``
+        is provided).
+    conversion_megajanskys : float, optional
+        Explicit conversion factor from DN/s to MJy/sr (when ``zeropoint_ab`` is provided).
+    pixelarea_steradians : float, optional
+        Explicit average pixel solid angle in steradians (when ``zeropoint_ab`` is provided).
+    flux_scale : float, default=1.0
+        Multiplicative scale applied to ``10**(-0.4 * inst_mag)`` when ``zeropoint_ab`` is None.
+
+    Returns
+    -------
+    flux_dn_s : float or np.ndarray
+        Flux in L2 image units (DN/s).
+    flux_err_dn_s : float or np.ndarray (optional)
+        Flux uncertainty in DN/s (only returned if ``inst_mag_err`` is provided).
+    """
+    mag_arr = np.asarray(inst_mag, dtype=float)
+    if zeropoint_ab is not None:
+        ab_mag = mag_arr + float(zeropoint_ab)
+        if np.ndim(inst_mag) == 0:
+            ab_mag = float(ab_mag)
+        return convert_abmag_to_l2_flux(
+            ab_mag=ab_mag,
+            ab_mag_err=inst_mag_err,
+            meta=meta,
+            conversion_megajanskys=conversion_megajanskys,
+            pixelarea_steradians=pixelarea_steradians,
+        )
+
+    flux_dn_s = float(flux_scale) * (10.0 ** (-0.4 * mag_arr))
+    if np.ndim(inst_mag) == 0:
+        flux_dn_s = float(flux_dn_s)
+
+    if inst_mag_err is not None:
+        err_arr = np.asarray(inst_mag_err, dtype=float)
+        flux_err_dn_s = flux_dn_s * (np.log(10.0) / 2.5) * err_arr
+        if np.ndim(inst_mag_err) == 0:
+            flux_err_dn_s = float(flux_err_dn_s)
+        return flux_dn_s, flux_err_dn_s
+
+    return flux_dn_s
+
+
 def _extract_time_and_flux(
     flux: np.ndarray,
     time: Optional[np.ndarray] = None,
@@ -1445,6 +1688,7 @@ def compute_p2p_scatter(
     time: Optional[np.ndarray] = None,
     normalize: bool = False,
     ppm: bool = False,
+    ppt: bool = False,
 ) -> float:
     r"""
     Compute the point-to-point ($\sigma_{\text{P2P}}$) scatter of a light curve.
@@ -1467,6 +1711,9 @@ def compute_p2p_scatter(
         If True, normalize by the median flux (dimensionless relative scatter).
     ppm : bool, default=False
         If True, normalize by the median flux and express in parts-per-million (ppm).
+        Overrides `normalize` and `ppt`.
+    ppt : bool, default=False
+        If True, normalize by the median flux and express in parts-per-thousand (ppt).
         Overrides `normalize`.
 
     Returns
@@ -1490,6 +1737,9 @@ def compute_p2p_scatter(
     if ppm:
         norm = med if med != 0 else 1.0
         return float((sigma_p2p / norm) * 1e6)
+    elif ppt:
+        norm = med if med != 0 else 1.0
+        return float((sigma_p2p / norm) * 1e3)
     elif normalize:
         norm = med if med != 0 else 1.0
         return float(sigma_p2p / norm)
@@ -1502,6 +1752,7 @@ def compute_rms(
     time: Optional[np.ndarray] = None,
     normalize: bool = False,
     ppm: bool = False,
+    ppt: bool = False,
     sigma_clip: Optional[float] = None,
 ) -> float:
     """
@@ -1517,6 +1768,9 @@ def compute_rms(
         If True, normalize by the median flux (dimensionless relative scatter).
     ppm : bool, default=False
         If True, normalize by the median flux and express in parts-per-million (ppm).
+        Overrides `normalize` and `ppt`.
+    ppt : bool, default=False
+        If True, normalize by the median flux and express in parts-per-thousand (ppt).
         Overrides `normalize`.
     sigma_clip : float, optional
         If provided, clip outliers separated from the median by more than `sigma_clip`
@@ -1547,6 +1801,9 @@ def compute_rms(
     if ppm:
         norm = med if med != 0 else 1.0
         return float((rms / norm) * 1e6)
+    elif ppt:
+        norm = med if med != 0 else 1.0
+        return float((rms / norm) * 1e3)
     elif normalize:
         norm = med if med != 0 else 1.0
         return float(rms / norm)
@@ -1562,6 +1819,8 @@ def compute_cdpp(
     savgol_polyorder: int = 2,
     sigma: float = 5.0,
     niters: int = 3,
+    ppt: bool = True,
+    ppm: bool = False,
 ) -> float:
     """
     Estimate the Combined Differential Photometric Precision (CDPP) metric
@@ -1583,11 +1842,15 @@ def compute_cdpp(
         Outlier clipping threshold in standard deviations.
     niters : int, default=3
         Number of iterations for outlier rejection during Savitzky-Golay trend estimation.
+    ppt : bool, default=True
+        Whether to express CDPP in parts-per-thousand (ppt). Default is True.
+    ppm : bool, default=False
+        Whether to express CDPP in parts-per-million (ppm). Overrides `ppt`.
 
     Returns
     -------
     cdpp : float
-        CDPP noise metric in parts-per-million (ppm).
+        CDPP noise metric in parts-per-thousand (ppt) by default, or ppm / fraction.
     """
     t, f = _extract_time_and_flux(flux, time)
     n_pts = len(f)
@@ -1648,16 +1911,17 @@ def compute_cdpp(
     if len(detrended_clean) < 2:
         return 0.0
 
-    # 3. Normalize in parts-per-million (ppm)
+    # 3. Normalize in parts-per-thousand (ppt) by default (or ppm / relative)
     med_clean = float(np.median(detrended_clean))
-    norm_ppm = (detrended_clean / med_clean - 1.0) * 1e6
+    scale = 1e6 if ppm else (1e3 if ppt else 1.0)
+    norm_scaled = (detrended_clean / med_clean - 1.0) * scale
 
     # 4. Running mean with window transit_duration
-    dur = min(transit_duration, len(norm_ppm))
+    dur = min(transit_duration, len(norm_scaled))
     if dur <= 1:
-        return float(np.std(norm_ppm))
+        return float(np.std(norm_scaled))
 
-    cumsum = np.cumsum(np.insert(norm_ppm, 0, 0.0))
+    cumsum = np.cumsum(np.insert(norm_scaled, 0, 0.0))
     rm = (cumsum[dur:] - cumsum[:-dur]) / float(dur)
     return float(np.std(rm))
 
@@ -1669,11 +1933,12 @@ def compute_lightcurve_metrics(
     savgol_window: int = 101,
     savgol_polyorder: int = 2,
     sigma: float = 5.0,
-    ppm: bool = True,
+    ppt: bool = True,
+    ppm: bool = False,
     normalize: bool = True,
 ) -> Dict[str, float]:
     """
-    Compute comprehensive light curve precision metrics: CDPP, RMS, and point-to-point (P2P) scatter.
+    Compute comprehensive light curve precision metrics: CDPP, RMS, P2P, and MAD scatter.
 
     Parameters
     ----------
@@ -1689,19 +1954,21 @@ def compute_lightcurve_metrics(
         Polynomial order for Savitzky-Golay filter.
     sigma : float, default=5.0
         Outlier rejection threshold in standard deviations for CDPP and RMS.
-    ppm : bool, default=True
-        Whether to return metrics in parts-per-million (ppm). CDPP is always in ppm.
+    ppt : bool, default=True
+        Whether to return metrics in parts-per-thousand (ppt). Default is True.
+    ppm : bool, default=False
+        Whether to return metrics in parts-per-million (ppm). Overrides `ppt`.
     normalize : bool, default=True
-        Whether to normalize RMS and P2P scatter by median flux.
+        Whether to normalize RMS, P2P, and MAD scatter by median flux.
 
     Returns
     -------
     metrics : dict of float
         Dictionary containing:
-        - 'cdpp': CDPP noise metric in ppm
-        - 'rms': RMS scatter (in ppm if ppm=True, or relative/raw)
-        - 'p2p': Point-to-point scatter sigma_P2P (in ppm if ppm=True, or relative/raw)
-        - 'mad': Median absolute deviation of flux (in ppm if ppm=True, or relative/raw)
+        - 'cdpp': CDPP noise metric (in ppt by default)
+        - 'rms': RMS scatter (in ppt by default, or ppm/relative/raw)
+        - 'p2p': Point-to-point scatter sigma_P2P (in ppt by default, or ppm/relative/raw)
+        - 'mad': Median absolute deviation of flux (in ppt by default, or ppm/relative/raw)
     """
     t, f = _extract_time_and_flux(flux, time)
     cdpp_val = compute_cdpp(
@@ -1711,15 +1978,20 @@ def compute_lightcurve_metrics(
         savgol_window=savgol_window,
         savgol_polyorder=savgol_polyorder,
         sigma=sigma,
+        ppt=ppt,
+        ppm=ppm,
     )
-    rms_val = compute_rms(f, time=t, normalize=normalize, ppm=ppm, sigma_clip=sigma)
-    p2p_val = compute_p2p_scatter(f, time=t, normalize=normalize, ppm=ppm)
+    rms_val = compute_rms(f, time=t, normalize=normalize, ppm=ppm, ppt=ppt, sigma_clip=sigma)
+    p2p_val = compute_p2p_scatter(f, time=t, normalize=normalize, ppm=ppm, ppt=ppt)
 
     med = float(np.median(f)) if len(f) > 0 else 1.0
     mad_val = float(np.median(np.abs(f - med))) if len(f) > 0 else 0.0
     if ppm:
         norm = med if med != 0 else 1.0
         mad_val = float((mad_val / norm) * 1e6)
+    elif ppt:
+        norm = med if med != 0 else 1.0
+        mad_val = float((mad_val / norm) * 1e3)
     elif normalize:
         norm = med if med != 0 else 1.0
         mad_val = float(mad_val / norm)
@@ -1734,4 +2006,267 @@ def compute_lightcurve_metrics(
 
 # Alias for compute_lightcurve_metrics
 compute_precision_metrics = compute_lightcurve_metrics
+
+
+ROMAN_WFI_F146_GBTDS_DEFAULTS: Dict[str, float] = {
+    "exposure_time": 66.41188,        # s (IM_66_6_V2, MA Table 1049: 21 reads * 3.16247 s)
+    "n_resultants": 6,                # MultiAccum resultants in IM_66_6_V2
+    "frames_per_resultant": 3.5,      # Effective average frames per resultant (21 / 6)
+    "zeropoint_ab": 27.65,            # AB mag yielding 1 e-/s in F146 (IPAC param-db / WFI02)
+    "n_eff_pixels": 12.18,            # Effective PSF noise pixels 1 / sum(P_i^2) for F146 (IPAC)
+    "encircled_fraction": 1.0,        # Encircled energy fraction (1.0 for PSF-weighted photometry)
+    "sky_background": 2.5,            # e-/s/pix (zodiacal + thermal + diffuse bulge)
+    "dark_current": 0.016,            # e-/s/pix (STScI TVAC average < 0.02 e-/s/pix)
+    "read_noise": 10.0,               # e-/pix single-frame uncorrelated read noise
+    "correlated_noise_floor": 5.0,    # e-/pix ramp correlated noise floor (STScI Quick Ref)
+    "spatial_corr_rho": 0.15,         # Spatial 1/f correlation across adjacent PSF row pixels
+    "systematic_floor_ppm": 1000.0,   # ppm (~1 mmag bright-end GBTDS systematic floor)
+    "gain": 1.67,                     # e-/DN IPC-corrected effective gain
+}
+
+
+def compute_wfi_noise_floor(
+    ab_mag: Union[float, npt.ArrayLike],
+    exposure_time: float = ROMAN_WFI_F146_GBTDS_DEFAULTS["exposure_time"],
+    n_resultants: int = int(ROMAN_WFI_F146_GBTDS_DEFAULTS["n_resultants"]),
+    frames_per_resultant: float = ROMAN_WFI_F146_GBTDS_DEFAULTS["frames_per_resultant"],
+    zeropoint_ab: float = ROMAN_WFI_F146_GBTDS_DEFAULTS["zeropoint_ab"],
+    n_eff_pixels: float = ROMAN_WFI_F146_GBTDS_DEFAULTS["n_eff_pixels"],
+    encircled_fraction: float = ROMAN_WFI_F146_GBTDS_DEFAULTS["encircled_fraction"],
+    sky_background: float = ROMAN_WFI_F146_GBTDS_DEFAULTS["sky_background"],
+    dark_current: float = ROMAN_WFI_F146_GBTDS_DEFAULTS["dark_current"],
+    read_noise: float = ROMAN_WFI_F146_GBTDS_DEFAULTS["read_noise"],
+    correlated_noise_floor: float = ROMAN_WFI_F146_GBTDS_DEFAULTS["correlated_noise_floor"],
+    spatial_corr_rho: float = ROMAN_WFI_F146_GBTDS_DEFAULTS["spatial_corr_rho"],
+    systematic_floor_ppm: float = ROMAN_WFI_F146_GBTDS_DEFAULTS["systematic_floor_ppm"],
+    n_exposures: int = 1,
+    gain: float = ROMAN_WFI_F146_GBTDS_DEFAULTS["gain"],
+    meta: Optional[Union[Dict[str, Any], Any]] = None,
+    unit: str = "ppt",
+    return_components: bool = False,
+) -> Union[float, np.ndarray, Dict[str, Union[float, np.ndarray]]]:
+    r"""
+    Compute the expected photometric noise floor for Roman WFI as a function of AB magnitude.
+
+    By default, parameters are configured for 66-second exposures in the **F146** wide filter
+    matching the **Galactic Bulge Time-Domain Survey (GBTDS)** MultiAccum sequence
+    (`IM_66_6_V2`, MA Table 1049), combining specifications from STScI RDox, the IPAC
+    Roman Parameter Database (`wfi_imaging`), and Rauscher et al. (2007) ramp-fitting statistics.
+
+    The variance budget in electrons$^2$ for a single exposure is modeled as:
+
+    .. math::
+        \sigma_{\text{tot}, e^-}^2 = f_{\text{ramp,shot}} \, S
+            + N_{\text{eff}} \, f_{\text{ramp,shot}} \, (\dot{B}_{\text{sky}} + \dot{D}) \, t_{\text{exp}}
+            + N_{\text{eff}} \left[ 1 + \rho_{1/f} \left(\sqrt{N_{\text{eff}}} - 1\right) \right]
+              \left(\sigma_{\text{rn,white}}^2 + \sigma_{\text{corr,ramp}}^2\right)
+
+    where:
+    - $f_{\text{ramp,shot}} = \frac{6(n^2 + 1)}{5n(n + 1)}$ is the MultiAccum Poisson ramp correlation factor,
+    - $\sigma_{\text{rn,white}}^2 = \frac{12(n - 1)}{m n(n + 1)} \sigma_{\text{read}}^2$ is the ramp-reduced uncorrelated read noise,
+    - $\sigma_{\text{corr,ramp}}$ is the temporal correlated noise floor (5 $e^-$/pix),
+    - $\rho_{1/f}$ models residual spatial $1/f$ striping covariance across the PSF footprint.
+
+    Finally, the relative photon + detector noise across `n_exposures` is combined in
+    quadrature with the bright-end instrumental systematic noise floor (`systematic_floor_ppm`).
+
+    Parameters
+    ----------
+    ab_mag : float or array-like
+        Source AB magnitude(s) in the target bandpass (e.g., F146).
+    exposure_time : float, default=66.41188
+        Effective integration time per exposure in seconds (`IM_66_6_V2`).
+    n_resultants : int, default=6
+        Number of MultiAccum resultants along the ramp ($n \ge 2$).
+    frames_per_resultant : float, default=3.5
+        Effective number of averaged detector frames per resultant ($m$).
+    zeropoint_ab : float, default=27.65
+        AB magnitude yielding a total count rate of $1\,\text{e}^-/\text{s}$ (used when `meta` is None).
+    n_eff_pixels : float, default=12.18
+        Effective number of PSF noise pixels $N_{\text{eff}} = 1 / \sum P_i^2$ (IPAC F146 default).
+        For circular aperture photometry of radius $r$, pass $\pi r^2$.
+    encircled_fraction : float, default=1.0
+        Fraction of total stellar flux recovered within the photometric weighting/aperture
+        (`1.0` for PSF-weighted photometry).
+    sky_background : float, default=2.5
+        Total sky + zodiacal + telescope thermal + diffuse background rate ($\text{e}^-/\text{s}/\text{pixel}$).
+    dark_current : float, default=0.016
+        Detector dark current rate ($\text{e}^-/\text{s}/\text{pixel}$).
+    read_noise : float, default=10.0
+        Uncorrelated per-read white read noise ($\text{e}^-/\text{pixel}$).
+    correlated_noise_floor : float, default=5.0
+        Correlated read-noise floor per pixel ($\text{e}^-/\text{pixel}$, STScI WFI Quick Reference).
+    spatial_corr_rho : float, default=0.15
+        Effective spatial $1/f$ noise correlation coefficient across pixels in the PSF footprint
+        ($0 \le \rho_{1/f} \le 1$).
+    systematic_floor_ppm : float, default=1000.0
+        Bright-end correlated instrumental systematic noise floor in ppm (e.g., jitter/flat/IPC/PSF
+        residuals; `1000` ppm $\approx 1\,\text{mmag}$ in GBTDS simulations). Set to `0.0` for pure
+        photon + detector floor.
+    n_exposures : int, default=1
+        Number of co-added or binned exposures (scales stochastic variance by $1/N_{\text{exp}}$;
+        systematic floor is kept unscaled unless explicitly adjusted by caller).
+    gain : float, default=1.67
+        Effective IPC-corrected detector gain ($\text{e}^-/\text{DN}$), used when `meta` is provided.
+    meta : dict, astropy.table.Table, or asdf.AsdfFile, optional
+        Optional Roman L2 photometry metadata container passed to `convert_abmag_to_l2_flux`
+        to compute exact DN/s rate before scaling by `gain`.
+    unit : {'ppm', 'ppt', 'mmag', 'rel', 'fraction', 'snr'}, default='ppt'
+        Output unit for the returned noise floor (or SNR).
+    return_components : bool, default=False
+        If True, return a dictionary decomposing `total`, `photon`, `background`, `dark`,
+        `read_noise`, `correlated_noise`, `systematic`, `flux_e`, and `snr`.
+
+    Returns
+    -------
+    noise_floor : float, np.ndarray, or dict
+        Expected relative photometric noise in `unit` (or component dict if `return_components=True`).
+    """
+    if exposure_time <= 0:
+        raise ValueError(f"exposure_time must be positive, got {exposure_time}.")
+    if n_resultants < 2:
+        raise ValueError(f"n_resultants must be >= 2 for up-the-ramp fitting, got {n_resultants}.")
+    if frames_per_resultant <= 0:
+        raise ValueError(f"frames_per_resultant must be positive, got {frames_per_resultant}.")
+    if n_eff_pixels <= 0:
+        raise ValueError(f"n_eff_pixels must be positive, got {n_eff_pixels}.")
+    if not (0.0 < encircled_fraction <= 1.0):
+        raise ValueError(f"encircled_fraction must be in (0, 1], got {encircled_fraction}.")
+    if sky_background < 0 or dark_current < 0 or read_noise < 0 or correlated_noise_floor < 0:
+        raise ValueError("Noise and background rates must be non-negative.")
+    if not (0.0 <= spatial_corr_rho <= 1.0):
+        raise ValueError(f"spatial_corr_rho must be in [0, 1], got {spatial_corr_rho}.")
+    if systematic_floor_ppm < 0:
+        raise ValueError(f"systematic_floor_ppm must be non-negative, got {systematic_floor_ppm}.")
+    if n_exposures < 1:
+        raise ValueError(f"n_exposures must be >= 1, got {n_exposures}.")
+    if gain <= 0:
+        raise ValueError(f"gain must be positive, got {gain}.")
+
+    unit_norm = unit.strip().lower()
+    if unit_norm == "fraction":
+        unit_norm = "rel"
+    if unit_norm not in ("ppm", "ppt", "mmag", "rel", "snr"):
+        raise ValueError(
+            f"Unsupported unit '{unit}'. Expected 'ppm', 'ppt', 'mmag', 'rel', or 'snr'."
+        )
+
+    is_scalar = np.ndim(ab_mag) == 0
+    mag_arr = np.asarray(ab_mag, dtype=float)
+
+    # 1. Source count rate in electrons/s and total electrons
+    if meta is not None:
+        flux_rate_dn_s = np.asarray(convert_abmag_to_l2_flux(mag_arr, meta=meta), dtype=float)
+        flux_rate_e = flux_rate_dn_s * float(gain)
+    else:
+        flux_rate_e = 10.0 ** (-0.4 * (mag_arr - float(zeropoint_ab)))
+
+    total_flux_e = flux_rate_e * float(exposure_time)
+    signal_e = float(encircled_fraction) * total_flux_e
+
+    # 2. Rauscher et al. (2007) MultiAccum ramp factors
+    n = float(n_resultants)
+    m = float(frames_per_resultant)
+    f_ramp_shot = (6.0 * (n**2 + 1.0)) / (5.0 * n * (n + 1.0))
+    f_ramp_rn = (12.0 * (n - 1.0)) / (m * n * (n + 1.0))
+
+    # 3. Single-exposure variance terms (in electrons^2)
+    var_photon_e2 = f_ramp_shot * signal_e
+    var_bkg_e2 = float(n_eff_pixels) * f_ramp_shot * float(sky_background) * float(exposure_time)
+    var_dark_e2 = float(n_eff_pixels) * f_ramp_shot * float(dark_current) * float(exposure_time)
+
+    # Read noise & correlated noise (temporal ramp floor + spatial 1/f row correlation)
+    var_rn_white_pix = f_ramp_rn * (float(read_noise) ** 2)
+    var_corr_ramp_pix = float(correlated_noise_floor) ** 2
+    spatial_factor = float(spatial_corr_rho) * max(np.sqrt(float(n_eff_pixels)) - 1.0, 0.0)
+
+    var_rn_white_e2 = float(n_eff_pixels) * var_rn_white_pix
+    var_corr_e2 = float(n_eff_pixels) * (
+        var_corr_ramp_pix + spatial_factor * (var_rn_white_pix + var_corr_ramp_pix)
+    )
+
+    # 4. Relative noise contributions across n_exposures
+    inv_sig_nexp = 1.0 / (signal_e * np.sqrt(float(n_exposures)))
+    rel_photon = np.sqrt(var_photon_e2) * inv_sig_nexp
+    rel_bkg = np.sqrt(var_bkg_e2) * inv_sig_nexp
+    rel_dark = np.sqrt(var_dark_e2) * inv_sig_nexp
+    rel_rn = np.sqrt(var_rn_white_e2) * inv_sig_nexp
+    rel_corr = np.sqrt(var_corr_e2) * inv_sig_nexp
+    rel_sys = np.full_like(mag_arr, float(systematic_floor_ppm) * 1e-6, dtype=float)
+
+    rel_total = np.sqrt(
+        rel_photon**2 + rel_bkg**2 + rel_dark**2 + rel_rn**2 + rel_corr**2 + rel_sys**2
+    )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        snr_total = np.where(rel_total > 0, 1.0 / rel_total, np.inf)
+
+    def _convert(rel_val: np.ndarray) -> Union[float, np.ndarray]:
+        if unit_norm == "ppm":
+            out = rel_val * 1e6
+        elif unit_norm == "ppt":
+            out = rel_val * 1e3
+        elif unit_norm == "mmag":
+            out = (2.5 / np.log(10.0)) * 1e3 * rel_val
+        elif unit_norm == "rel":
+            out = rel_val
+        else:  # "snr"
+            with np.errstate(divide="ignore", invalid="ignore"):
+                out = np.where(rel_val > 0, 1.0 / rel_val, np.inf)
+        return float(out) if is_scalar else out
+
+    if return_components:
+        return {
+            "total": _convert(rel_total),
+            "photon": _convert(rel_photon),
+            "background": _convert(rel_bkg),
+            "dark": _convert(rel_dark),
+            "read_noise": _convert(rel_rn),
+            "correlated_noise": _convert(rel_corr),
+            "systematic": _convert(rel_sys),
+            "flux_e": float(signal_e) if is_scalar else signal_e,
+            "snr": float(snr_total) if is_scalar else snr_total,
+        }
+
+    return _convert(rel_total)
+
+
+def coerce_mid_time_to_jd(values: Any) -> np.ndarray:
+    """
+    Convert a sequence or column of timestamps into a 1D ``float64`` array of JD values.
+
+    Handles ``astropy.time.Time`` objects (scalar or vector), numeric JD floats/ints,
+    ``NaN``/``None`` placeholders (mapped to ``np.nan``), and time strings/datetimes
+    parseable by ``astropy.time.Time``. Mixed ``object`` columns containing both
+    ``Time`` objects and ``np.nan`` entries from failed cutout frames are converted
+    without error.
+    """
+    if isinstance(values, Time):
+        return np.atleast_1d(np.asarray(values.jd, dtype=np.float64)).astype(
+            np.float64, copy=False
+        )
+
+    if isinstance(values, np.ndarray) and np.issubdtype(values.dtype, np.number):
+        return np.atleast_1d(np.asarray(values, dtype=np.float64))
+
+    if isinstance(values, pd.Series) and pd.api.types.is_numeric_dtype(values.dtype):
+        return values.to_numpy(dtype=np.float64, na_value=np.nan)
+
+    seq = list(values)
+    out = np.empty(len(seq), dtype=np.float64)
+    for i, x in enumerate(seq):
+        if x is None or (isinstance(x, (float, np.floating)) and np.isnan(x)):
+            out[i] = np.nan
+        elif isinstance(x, Time) or hasattr(x, "jd"):
+            out[i] = float(x.jd)
+        elif isinstance(x, (bool, np.bool_)):
+            raise TypeError(f"Unsupported boolean value in mid_time: {x!r}")
+        elif isinstance(x, (int, float, np.number)):
+            out[i] = float(x)
+        elif pd.isna(x):
+            out[i] = np.nan
+        else:
+            out[i] = float(Time(x).jd)
+    return out
+
+
 

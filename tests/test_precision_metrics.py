@@ -31,6 +31,9 @@ def test_compute_p2p_scatter():
     p2p_ppm = compute_p2p_scatter(flux, ppm=True)
     assert np.isclose(p2p_ppm, (true_sigma / 1000.0) * 1e6, rtol=0.05)
 
+    p2p_ppt = compute_p2p_scatter(flux, ppt=True)
+    assert np.isclose(p2p_ppt, (true_sigma / 1000.0) * 1e3, rtol=0.05)
+
 
 def test_compute_rms():
     # 1. Constant array has 0 RMS
@@ -49,9 +52,12 @@ def test_compute_rms():
     rms_clipped = compute_rms(flux_with_outlier, sigma_clip=5.0)
     assert np.isclose(rms_clipped, true_sigma, rtol=0.05)
 
-    # 4. Normalization and ppm
+    # 4. Normalization, ppm, and ppt
     rms_ppm = compute_rms(flux, ppm=True)
     assert np.isclose(rms_ppm, (true_sigma / 500.0) * 1e6, rtol=0.05)
+
+    rms_ppt = compute_rms(flux, ppt=True)
+    assert np.isclose(rms_ppt, (true_sigma / 500.0) * 1e3, rtol=0.05)
 
 
 def test_numpy_arrays_and_edge_cases():
@@ -79,9 +85,12 @@ def test_numpy_arrays_and_edge_cases():
     assert np.isfinite(m_nan["rms"])
     assert np.isfinite(m_nan["p2p"])
 
-    # 3. Alias test
+    # 3. Alias and default ppt vs explicit ppm check
     m_alias = compute_precision_metrics(f, time=t)
     assert m_alias == m
+    m_ppm = compute_lightcurve_metrics(f, time=t, ppm=True)
+    for key in ("cdpp", "rms", "p2p", "mad"):
+        assert np.isclose(m[key] * 1e3, m_ppm[key], rtol=1e-12)
 
     # 4. Out-of-order time array gets sorted
     perm = np.random.permutation(len(t))

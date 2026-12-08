@@ -174,6 +174,10 @@ def test_write_and_read_lightcurve_fits_roundtrip():
                 assert "MAD_PSF" in hdr_obj
                 assert hdr_obj["CDPP_PSF"] > 0
                 assert hdr_obj["RMS_PSF"] > 0
+                assert "[ppt]" in hdr_obj.comments["CDPP_PSF"]
+                assert "[ppt]" in hdr_obj.comments["RMS_PSF"]
+                assert "[ppt]" in hdr_obj.comments["P2P_PSF"]
+                assert "[ppt]" in hdr_obj.comments["MAD_PSF"]
 
                 assert "CDPP_ISO" in hdr_obj
                 assert "RMS_ISO" in hdr_obj
@@ -221,6 +225,7 @@ def test_extractor_to_fits(sample_extractor):
         model_bkg=True,
         bkg_nknots=3,
         do_aperture=True,
+        do_isophote=True,
         aperture_radius=3,
     )
 
@@ -384,6 +389,7 @@ def test_extractor_to_fits_s3(sample_extractor):
         model_bkg=True,
         bkg_nknots=3,
         do_aperture=True,
+        do_isophote=True,
         aperture_radius=3,
     )
 
