@@ -520,3 +520,73 @@ def test_execution_plan_propagation(tmp_path: Path):
                 execution_plan=7,
             )
     assert mock_l2.call_args.kwargs["execution_plan"] == 7
+
+
+def test_slurm_conda_pack_staging_and_cleanup(tmp_path: Path):
+    import os
+    import subprocess
+    import sys
+    import tarfile
+
+    slurm_script = Path(__file__).resolve().parents[2] / "pipeline" / "run_pipeline_slurm.sh"
+    assert slurm_script.is_file()
+
+    # Build a minimal mock conda-pack archive
+    src_env = tmp_path / "src_env"
+    bin_dir = src_env / "bin"
+    bin_dir.mkdir(parents=True)
+    marker_file = tmp_path / "markers.txt"
+
+    activate_sh = bin_dir / "activate"
+    activate_sh.write_text(f'echo "ACTIVATED:$PWD" >> "{marker_file}"\n')
+
+    conda_unpack_sh = bin_dir / "conda-unpack"
+    conda_unpack_sh.write_text(f'#!/usr/bin/env bash\necho "UNPACKED:$0" >> "{marker_file}"\n')
+    conda_unpack_sh.chmod(0o755)
+
+    py_wrapper = bin_dir / "python"
+    py_wrapper.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n')
+    py_wrapper.chmod(0o755)
+
+    tar_path = tmp_path / "conda_env_roman-trexs-uv.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        tf.add(bin_dir, arcname="bin")
+
+    node_tmpdir = tmp_path / "node_tmpdir"
+    node_tmpdir.mkdir()
+    targets_file = tmp_path / "targets_pid01055_sca02_batch0001.txt"
+    targets_file.write_text("# ra dec cutout_size plot_flag target_id\n250.3 36.5 25 0 J1\n")
+
+    # Point --s3-dest-dir and --output-base-dir into tmp_path and use --push-only?
+    # Better: use --dry-run-s3 / --push-only or fake non-existent env-file so batch fails cleanly AFTER conda staging
+    # Actually let's use --push-only is skipped python? Instead create a fake outputs dir & pass --push-only?
+    # Wait: even better, test real python check via --no-mast-l2 with missing data dir -> fails after resolve_python_bin validates staged python!
+    env = os.environ.copy()
+    env.update({
+        "TMPDIR": str(node_tmpdir),
+        "USER": "testuser",
+        "SLURM_JOB_ID": "77777",
+        "CONDA_PACK_TAR": str(tar_path),
+    })
+
+    res = subprocess.run(
+        [
+            "bash",
+            str(slurm_script),
+            str(targets_file),
+            "--env-file",
+            str(tmp_path / "nonexistent.env"),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    # Even though missing env-file causes exit 1 inside run_batch_local.sh, staging & cleanup trap MUST run
+    assert res.returncode != 0
+    markers = marker_file.read_text()
+    assert "ACTIVATED:" in markers
+    assert "UNPACKED:" in markers
+    staged_dir = node_tmpdir / "testuser" / "roman-trexs-uv_77777"
+    assert str(staged_dir) in res.stdout
+    assert not staged_dir.exists(), "Node-local staged env must be cleaned up on exit!"

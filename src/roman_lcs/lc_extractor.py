@@ -32,6 +32,7 @@ from .machine import Machine
 from .prf import RomanSimplePSF
 from .utils import (
     _make_A_cartesian,
+    coerce_mid_time_to_jd,
     solve_dense_linear_model_blocked,
     solve_linear_model,
 )
@@ -168,6 +169,7 @@ class LCExtractor(Machine):
             Shape of 2D image
         """
 
+        time = coerce_mid_time_to_jd(time)
         self.ref_frame = 0
         if cadenceno is not None:
             self.cadenceno = cadenceno 
@@ -1895,7 +1897,7 @@ class LCExtractor(Machine):
             {
                 "in_bounds": in_bounds,
                 "input_position_cutout": pos_list,
-                "mid_time": Time(self.time, format="jd"),
+                "mid_time": Time(coerce_mid_time_to_jd(self.time), format="jd"),
             }
         )
         cutout_dict = {

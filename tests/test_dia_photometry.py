@@ -542,3 +542,73 @@ def test_plot_diagnostics_5x3_layout_direct_and_dia(tmp_path):
         random_seed=3,
     )
     assert png_nodia.is_file() and png_nodia.stat().st_size > 10_000
+
+
+def test_coerce_mid_time_to_jd_handles_mixed_types_and_nans():
+    """Mixed Time objects, NaNs from failed cutouts, floats, and strings coerce to float64 JD."""
+    import pytest
+    from astropy.time import Time
+    from roman_lcs.utils import coerce_mid_time_to_jd
+
+    t0 = Time("2027-01-15T12:00:00", format="isot", scale="utc")
+    t1 = Time(2461421.25, format="jd")
+
+    mixed_series = pd.Series([t0, np.nan, None, float(t1.jd), "2027-01-16T00:00:00"], dtype=object)
+    jds = coerce_mid_time_to_jd(mixed_series)
+    assert jds.dtype == np.float64
+    assert jds.shape == (5,)
+    assert np.isclose(jds[0], t0.jd)
+    assert np.isnan(jds[1])
+    assert np.isnan(jds[2])
+    assert np.isclose(jds[3], t1.jd)
+    assert np.isclose(jds[4], Time("2027-01-16T00:00:00").jd)
+
+    # Vector Time and numeric fast paths
+    vec_jds = coerce_mid_time_to_jd(Time([t0.jd, t1.jd], format="jd"))
+    assert vec_jds.dtype == np.float64
+    assert np.allclose(vec_jds, [t0.jd, t1.jd])
+
+    float_jds = coerce_mid_time_to_jd(np.array([2461000.0, np.nan, 2461001.0]))
+    assert float_jds.dtype == np.float64
+    assert np.isnan(float_jds[1])
+
+    with pytest.raises(TypeError):
+        coerce_mid_time_to_jd([True, False])
+
+
+def test_dia_photometry_accepts_astropy_time_object_array():
+    """Passing an object array of astropy Time instances to LCExtractor works in DIA mode."""
+    from astropy.time import Time
+
+    ext = _build_dithered_dia_extractor(nt=12, transit_slice=slice(4, 7), transit_depth=-200.0)
+    time_objs = np.array([Time(t, format="jd") for t in ext.time], dtype=object)
+    ext_with_time_objs = LCExtractor(
+        time=time_objs,
+        flux=ext.flux_3d,
+        flux_err=ext.flux_err_3d,
+        ra=ext.ra_3d,
+        dec=ext.dec_3d,
+        sources=ext.sources.copy(),
+        column=ext.column_3d,
+        row=ext.row_3d,
+        cadenceno=ext.cadenceno,
+        wcs=ext.WCSs,
+        meta=ext.meta,
+        sources_flux_column="flux",
+        sources_mag_column="F146",
+    )
+    ext_with_time_objs.prf_model = ext.prf_model
+    assert ext_with_time_objs.time.dtype == np.float64
+
+    # Simulate direct post-init assignment of Time objects to self.time as well
+    ext_with_time_objs.time = time_objs
+    ext_with_time_objs.fit_prf_photometry(
+        targets=[0],
+        model_bkg=True,
+        fit_offsets=True,
+        do_dia=True,
+        dia_oversampling=3,
+        dia_lambda_smooth=0.1,
+    )
+    assert hasattr(ext_with_time_objs, "dia_model_cube")
+

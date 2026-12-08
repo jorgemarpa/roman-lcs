@@ -13,6 +13,7 @@ import numpy.typing as npt
 import pandas as pd
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
+from astropy.time import Time
 from astropy.visualization import simple_norm
 from matplotlib import animation, colors, patches
 from patsy import dmatrix
@@ -2227,5 +2228,45 @@ def compute_wfi_noise_floor(
         }
 
     return _convert(rel_total)
+
+
+def coerce_mid_time_to_jd(values: Any) -> np.ndarray:
+    """
+    Convert a sequence or column of timestamps into a 1D ``float64`` array of JD values.
+
+    Handles ``astropy.time.Time`` objects (scalar or vector), numeric JD floats/ints,
+    ``NaN``/``None`` placeholders (mapped to ``np.nan``), and time strings/datetimes
+    parseable by ``astropy.time.Time``. Mixed ``object`` columns containing both
+    ``Time`` objects and ``np.nan`` entries from failed cutout frames are converted
+    without error.
+    """
+    if isinstance(values, Time):
+        return np.atleast_1d(np.asarray(values.jd, dtype=np.float64)).astype(
+            np.float64, copy=False
+        )
+
+    if isinstance(values, np.ndarray) and np.issubdtype(values.dtype, np.number):
+        return np.atleast_1d(np.asarray(values, dtype=np.float64))
+
+    if isinstance(values, pd.Series) and pd.api.types.is_numeric_dtype(values.dtype):
+        return values.to_numpy(dtype=np.float64, na_value=np.nan)
+
+    seq = list(values)
+    out = np.empty(len(seq), dtype=np.float64)
+    for i, x in enumerate(seq):
+        if x is None or (isinstance(x, (float, np.floating)) and np.isnan(x)):
+            out[i] = np.nan
+        elif isinstance(x, Time) or hasattr(x, "jd"):
+            out[i] = float(x.jd)
+        elif isinstance(x, (bool, np.bool_)):
+            raise TypeError(f"Unsupported boolean value in mid_time: {x!r}")
+        elif isinstance(x, (int, float, np.number)):
+            out[i] = float(x)
+        elif pd.isna(x):
+            out[i] = np.nan
+        else:
+            out[i] = float(Time(x).jd)
+    return out
+
 
 

@@ -35,6 +35,7 @@ from roman_epsf import load_epsf
 
 from roman_lcs import LCExtractor, PhotutilsPSFAdapter
 from roman_lcs.catalog import format_coord_id, load_catalog
+from roman_lcs.utils import coerce_mid_time_to_jd
 from roman_lcs.scripts.extract_lightcurve import (
     GWCSAdapter,
     build_output_filename,
@@ -732,8 +733,8 @@ def extract_batch_lightcurves(
         )
 
         meta_df_t = metadatas[idx].copy()
-        # Convert mid_time to numerical JD / MJD
-        meta_df_t["mid_time"] = np.array([x.jd for x in meta_df_t["mid_time"]])
+        # Convert mid_time to numerical JD (preserving NaN for failed frames)
+        meta_df_t["mid_time"] = coerce_mid_time_to_jd(meta_df_t["mid_time"])
 
         bundle = {
             "target_id": tid,

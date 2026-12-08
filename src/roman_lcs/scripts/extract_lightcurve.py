@@ -33,7 +33,11 @@ from roman_lcs.catalog import (
     format_coord_id,
     load_catalog,
 )
-from roman_lcs.utils import convert_abmag_to_l2_flux, plot_img_aperture
+from roman_lcs.utils import (
+    coerce_mid_time_to_jd,
+    convert_abmag_to_l2_flux,
+    plot_img_aperture,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("roman_lc_extract")
@@ -1023,8 +1027,8 @@ def extract_lightcurve(
     meta_df = metadatas[0]
     gwcs_list = gwcsss[0]
 
-    # Convert mid_time to numerical JD / MJD
-    meta_df["mid_time"] = np.array([x.jd for x in meta_df["mid_time"]])
+    # Convert mid_time to numerical JD (preserving NaN for failed frames)
+    meta_df["mid_time"] = coerce_mid_time_to_jd(meta_df["mid_time"])
 
     # Filter empty / out-of-bounds epochs
     keep = meta_df["in_bounds"].values
