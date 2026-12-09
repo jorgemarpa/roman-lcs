@@ -412,8 +412,9 @@ def test_extract_lightcurve_defines_pid_dir_for_plot(tmp_path):
 
 def test_find_l2_files_loads_precomputed_l2_prodlists_and_filters_plan(tmp_path):
     """find_l2_files loads l2_prodlists CSV/Parquet and filters by execution_plan without querying MAST."""
-    import pandas as pd
     from unittest.mock import patch
+
+    import pandas as pd
 
     from roman_lcs.scripts import extract_lightcurve as el
 

@@ -80,48 +80,14 @@ uv run mkdocs serve
 
 `roman-lcs` provides both a Python API centered around `LCExtractor` and command-line tools for batch light curve extraction.
 
-### 1. Simulated Images
 
-Simulated images are produced by the `RImTimSim` package. Cutouts prepared by `roman-cuts` are loaded directly into `LCExtractor` to fit the empirical or semi-analytical PRF model, subtract background, and evaluate multiple aperture radii.
-
-#### Python Quickstart
-
-```python
-from roman_lcs import LCExtractor
-
-# Step 1: Load time-series cutouts from an ASDF container created by roman-cuts
-extractor = LCExtractor.from_asdf("target_cutout.asdf")
-
-# Step 2: Perform PRF fitting and aperture photometry
-extractor.fit_prf_photometry(
-    targets=[0],               # Target star index in the catalog
-    model_bkg=True,            # Model background scene
-    do_aperture=True,          # Extract aperture photometry
-    aperture_radius=3,         # Circular aperture radius in pixels
-)
-
-# Step 3: Export light curves and quality metrics to multi-extension FITS
-extractor.to_fits("target_lightcurve.fits")
-```
-
-#### Simulated Image and PRF Model Examples
-
-An example simulated full-frame image from `RImTimSim`:
-
-![sim_img](./figures/roman_wfi_field03_sca2_F146.png)
-
-Light curves are computed by fitting the PRF across every frame and saved into FITS files:
-
-![lc1](./figures/lc_ex_01.png)
-
----
-
-### 2. Roman Commissioning & Real Science Data (`ROMCOM`)
+### 1. Roman Commissioning Data (`ROMCOM`)
 
 `roman-lcs` extracts PRF, aperture, and Difference Image Analysis (DIA) light curves from real Roman WFI observations using cutouts from `roman_cuts.com`, ePSF models from `roman-epsf`, and standardized catalogs via `roman_lcs.catalog.load_catalog`.
 
 #### Expected Directory Layout
 For local or HPC runs, `roman-lcs` uses a canonical per-program hierarchy under `--data-dir` (e.g. `pid01055/`):
+
 - `l2/` — Calibrated L2 ASDF exposures (`r{PPPPP}{CC}..._wfi{DD}_{filter}_cal.asdf`)
 - `catalogs/` — Local `.csv`, `.parquet`, or `MATCHUP.MASTER.XYM` catalogs (falls back to MAST L4 if absent)
 - `epsf/` — Global ePSF FITS models (`roman_epsf_pid{PID}_wfi{DD}_{filter}_global.fits`)
