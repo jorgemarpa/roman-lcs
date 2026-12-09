@@ -1389,7 +1389,11 @@ class LCExtractor(Machine):
 
             y_sub_raw = self.flux[tdx] - median_bkg[tdx]
             y_safe_t = np.where(mask_k, y_sub_raw, 0.0)
-            safe_err2_t = np.where(mask_k, self.flux_err[tdx] ** 2, 1.0)
+            safe_err2_t = np.where(
+                mask_k,
+                np.asarray(self.flux_err[tdx], dtype=np.result_type(self.flux_err.dtype, np.float32)) ** 2,
+                1.0,
+            )
             inv_var_t = np.where(mask_k, 1.0 / safe_err2_t, 0.0)
 
             if model_bkg and bkg_terms_dense is not None:
@@ -1715,9 +1719,10 @@ class LCExtractor(Machine):
                 targets=targets,
                 data_sub=(self.flux - self.bkg_flux) if self.bkg_flux is not None else self.flux,
                 var_pix=(
-                    (self.flux_err ** 2) + (self.bkg_flux_err ** 2)
+                    (np.asarray(self.flux_err, dtype=np.result_type(self.flux_err.dtype, np.float32)) ** 2)
+                    + (self.bkg_flux_err ** 2)
                     if self.bkg_flux_err is not None
-                    else (self.flux_err ** 2)
+                    else (np.asarray(self.flux_err, dtype=np.result_type(self.flux_err.dtype, np.float32)) ** 2)
                 ),
                 valid_mask=self.pixel_mask,
                 bkg_pix=self.bkg_flux,

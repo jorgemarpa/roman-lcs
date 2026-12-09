@@ -1442,6 +1442,49 @@ def animate_cube(
     return ani
 
 
+def _resolve_njy_per_dn_s(
+    meta: Optional[Union[Dict[str, Any], Any]] = None,
+    conversion_megajanskys: Optional[float] = None,
+    pixelarea_steradians: Optional[float] = None,
+) -> float:
+    """Resolve the conversion factor from L2 DN/s to nJy using Roman photometry metadata."""
+    c_mjy_sr = conversion_megajanskys
+    pix_sr = pixelarea_steradians
+    c_ujy_arcsec = None
+    pix_arcsec = None
+
+    if meta is not None:
+        phot = None
+        if hasattr(meta, "meta") and isinstance(meta.meta, dict):
+            phot = meta.meta.get("photometry", meta.meta)
+        elif isinstance(meta, dict):
+            if "roman" in meta and "meta" in meta["roman"]:
+                phot = meta["roman"]["meta"].get("photometry", {})
+            elif "photometry" in meta:
+                phot = meta["photometry"]
+            else:
+                phot = meta
+
+        if phot is not None:
+            c_mjy_sr = c_mjy_sr or phot.get("conversion_megajanskys")
+            pix_sr = (
+                pix_sr or phot.get("pixelarea_steradians") or phot.get("pixel_area")
+            )
+            c_ujy_arcsec = phot.get("conversion_microjanskys")
+            pix_arcsec = phot.get("pixelarea_arcsecsq")
+
+    if c_mjy_sr is not None and pix_sr is not None:
+        return float(c_mjy_sr) * float(pix_sr) * 1e15
+    if c_ujy_arcsec is not None and pix_arcsec is not None:
+        return float(c_ujy_arcsec) * float(pix_arcsec) * 1e3
+
+    njy_per_dn_s = 67.509
+    print(
+        f"Warning: Photometry metadata not found. Using nominal F146 factor ({njy_per_dn_s:.3f} nJy / (DN/s))."
+    )
+    return njy_per_dn_s
+
+
 def convert_l4_flux_to_l2(
     flux_njy: Union[float, np.ndarray],
     flux_err_njy: Optional[Union[float, np.ndarray]] = None,
@@ -1478,48 +1521,11 @@ def convert_l4_flux_to_l2(
     flux_err_dn_s : float or np.ndarray (optional)
         Flux uncertainty in DN/s (only returned if `flux_err_njy` is provided).
     """
-    # 1. Resolve conversion factors from metadata if not explicitly passed
-    c_mjy_sr = conversion_megajanskys
-    pix_sr = pixelarea_steradians
-    c_ujy_arcsec = None
-    pix_arcsec = None
-
-    if meta is not None:
-        phot = None
-        # Astropy Table metadata
-        if hasattr(meta, "meta") and isinstance(meta.meta, dict):
-            phot = meta.meta.get("photometry", meta.meta)
-        # ASDF / datamodel / dict
-        elif isinstance(meta, dict):
-            if "roman" in meta and "meta" in meta["roman"]:
-                phot = meta["roman"]["meta"].get("photometry", {})
-            elif "photometry" in meta:
-                phot = meta["photometry"]
-            else:
-                phot = meta
-
-        if phot is not None:
-            c_mjy_sr = c_mjy_sr or phot.get("conversion_megajanskys")
-            pix_sr = (
-                pix_sr or phot.get("pixelarea_steradians") or phot.get("pixel_area")
-            )
-            c_ujy_arcsec = phot.get("conversion_microjanskys")
-            pix_arcsec = phot.get("pixelarea_arcsecsq")
-
-    # 2. Compute conversion scale: 1 DN/s in nJy
-    if c_mjy_sr is not None and pix_sr is not None:
-        # 1 MJy = 1e15 nJy
-        njy_per_dn_s = float(c_mjy_sr) * float(pix_sr) * 1e15
-    elif c_ujy_arcsec is not None and pix_arcsec is not None:
-        # 1 uJy = 1e3 nJy
-        njy_per_dn_s = float(c_ujy_arcsec) * float(pix_arcsec) * 1e3
-    else:
-        # Nominal fallback for Roman WFI F146 if metadata is completely missing
-        # (c_mjy_sr ~ 0.24039 MJy/sr / (DN/s), pixel scale ~ 0.11"/pixel -> 2.808e-13 sr)
-        njy_per_dn_s = 67.509
-        print(
-            f"Warning: Photometry metadata not found. Using nominal F146 factor ({njy_per_dn_s:.3f} nJy / (DN/s))."
-        )
+    njy_per_dn_s = _resolve_njy_per_dn_s(
+        meta=meta,
+        conversion_megajanskys=conversion_megajanskys,
+        pixelarea_steradians=pixelarea_steradians,
+    )
 
     # 3. Perform inverse transformation: nJy -> DN/s
     flux_dn_s = np.asarray(flux_njy, dtype=float) / njy_per_dn_s
@@ -1651,6 +1657,102 @@ def convert_instmag_to_l2_flux(
         return flux_dn_s, flux_err_dn_s
 
     return flux_dn_s
+
+
+def convert_l2_flux_to_abmag(
+    flux_dn_s: Union[float, np.ndarray],
+    flux_err_dn_s: Optional[Union[float, np.ndarray]] = None,
+    meta: Optional[Union[Dict[str, Any], Any]] = None,
+    conversion_megajanskys: Optional[float] = None,
+    pixelarea_steradians: Optional[float] = None,
+) -> Union[
+    Union[float, np.ndarray], Tuple[Union[float, np.ndarray], Union[float, np.ndarray]]
+]:
+    """
+    Convert Roman L2 calibrated image flux (DN/s) to AB magnitude(s).
+
+    Inverse of :func:`convert_abmag_to_l2_flux`: converts DN/s -> nJy using
+    Roman photometry metadata and evaluates ``m_AB = 31.40 - 2.5 * log10(F_nJy)``.
+    Non-positive fluxes yield ``NaN``.
+    """
+    njy_per_dn_s = _resolve_njy_per_dn_s(
+        meta=meta,
+        conversion_megajanskys=conversion_megajanskys,
+        pixelarea_steradians=pixelarea_steradians,
+    )
+    is_scalar = np.ndim(flux_dn_s) == 0
+    flux_arr = np.asarray(flux_dn_s, dtype=float)
+    valid = np.isfinite(flux_arr) & (flux_arr > 0)
+
+    ab_mag = np.full(flux_arr.shape, np.nan, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ab_mag[valid] = 31.40 - 2.5 * np.log10(flux_arr[valid] * njy_per_dn_s)
+
+    if is_scalar:
+        ab_mag_out: Union[float, np.ndarray] = float(ab_mag)
+    else:
+        ab_mag_out = ab_mag
+
+    if flux_err_dn_s is not None:
+        err_arr = np.asarray(flux_err_dn_s, dtype=float)
+        ab_mag_err = np.full(flux_arr.shape, np.nan, dtype=float)
+        ab_mag_err[valid] = (2.5 / np.log(10.0)) * (err_arr[valid] / flux_arr[valid])
+        if np.ndim(flux_err_dn_s) == 0 and is_scalar:
+            return ab_mag_out, float(ab_mag_err)
+        return ab_mag_out, ab_mag_err
+
+    return ab_mag_out
+
+
+def convert_instmag_to_abmag(
+    inst_mag: Union[float, np.ndarray],
+    inst_mag_err: Optional[Union[float, np.ndarray]] = None,
+    zeropoint_ab: Optional[float] = None,
+    meta: Optional[Union[Dict[str, Any], Any]] = None,
+    conversion_megajanskys: Optional[float] = None,
+    pixelarea_steradians: Optional[float] = None,
+    flux_scale: float = 1.0,
+) -> Union[
+    Union[float, np.ndarray], Tuple[Union[float, np.ndarray], Union[float, np.ndarray]]
+]:
+    """
+    Convert Roman instrumental magnitude(s) (e.g. from ``MATCHUP.MASTER.XYM``)
+    to AB magnitude(s).
+
+    When ``zeropoint_ab`` is provided, evaluates ``m_AB = inst_mag + zeropoint_ab``.
+    Otherwise, converts ``inst_mag`` to L2 flux (DN/s) using ``flux_scale`` and
+    applies the L2 photometry calibration from ``meta`` (or explicit
+    ``conversion_megajanskys`` and ``pixelarea_steradians``).
+    """
+    if zeropoint_ab is not None:
+        mag_arr = np.asarray(inst_mag, dtype=float) + float(zeropoint_ab)
+        ab_out: Union[float, np.ndarray] = float(mag_arr) if np.ndim(inst_mag) == 0 else mag_arr
+        if inst_mag_err is not None:
+            err_arr = np.asarray(inst_mag_err, dtype=float)
+            err_out: Union[float, np.ndarray] = float(err_arr) if np.ndim(inst_mag_err) == 0 else err_arr
+            return ab_out, err_out
+        return ab_out
+
+    conv = convert_instmag_to_l2_flux(
+        inst_mag=inst_mag,
+        inst_mag_err=inst_mag_err,
+        flux_scale=flux_scale,
+    )
+    if inst_mag_err is not None:
+        flux_dn_s, flux_err_dn_s = conv  # type: ignore[misc]
+        return convert_l2_flux_to_abmag(
+            flux_dn_s=flux_dn_s,
+            flux_err_dn_s=flux_err_dn_s,
+            meta=meta,
+            conversion_megajanskys=conversion_megajanskys,
+            pixelarea_steradians=pixelarea_steradians,
+        )
+    return convert_l2_flux_to_abmag(
+        flux_dn_s=conv,  # type: ignore[arg-type]
+        meta=meta,
+        conversion_megajanskys=conversion_megajanskys,
+        pixelarea_steradians=pixelarea_steradians,
+    )
 
 
 def _extract_time_and_flux(

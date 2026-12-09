@@ -116,7 +116,7 @@ cubes, metadatas, gwcsss = make_cutout(l2_files, ra=250.3565, dec=36.4925, size=
 cube, meta_df, gwcs_list = cubes[0], metadatas[0], gwcsss[0]
 meta_df["mid_time"] = coerce_mid_time_to_jd(meta_df["mid_time"])
 keep = meta_df["in_bounds"].values
-cube, meta_df = cube[:, keep], meta_df[keep].reset_index(drop=True)
+cube, meta_df = tuple(p[keep] for p in cube), meta_df[keep].reset_index(drop=True)
 gwcs_list = [g for g, k in zip(gwcs_list, keep) if k]
 
 # 2. Load standardized catalog (local CSV/Parquet/XYM or MAST L4) and ePSF model
