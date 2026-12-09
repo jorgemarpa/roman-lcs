@@ -1060,11 +1060,11 @@ def extract_lightcurve(
 
     # Filter empty / out-of-bounds epochs
     keep = meta_df["in_bounds"].values
-    cube = cube[:, keep]
+    cube = tuple(p[keep] for p in cube)
     meta_df = meta_df[keep]
     gwcs_list = [item for item, kp in zip(gwcs_list, keep) if kp]
 
-    nt = cube.shape[1]
+    nt = cube[0].shape[0]
     log.info(f"Retained {nt} valid in-bounds exposures.")
     if nt == 0:
         raise ValueError("Target coordinate is outside detector bounds for all provided exposures.")
@@ -1245,7 +1245,7 @@ def extract_lightcurve(
             target_idx=target_idx,
             epsf_model=epsf_model,
             output_png=plot_path,
-            dq_3d=cube[2] if cube.shape[0] > 2 else None,
+            dq_3d=cube[2] if len(cube) > 2 else None,
         )
 
     return output_path

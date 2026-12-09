@@ -15,7 +15,7 @@ import argparse
 import logging
 import os
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from typing import Any, Dict, List, Optional, Union
 
 # Enforce strict single-threaded execution per worker before importing numpy/scipy
@@ -235,6 +235,33 @@ def load_targets_file(targets_path: str, max_targets: Optional[int] = None) -> p
     return pd.DataFrame(rows)
 
 
+_WORKER_EPSF_MODEL = None
+
+
+def _init_batch_worker(epsf_model: Any) -> None:
+    """Store shared ePSF model once per worker process to avoid per-target pickling."""
+    global _WORKER_EPSF_MODEL
+    _WORKER_EPSF_MODEL = epsf_model
+
+
+def _slice_catalog_for_target(
+    cat_df: pd.DataFrame,
+    cat_ra: np.ndarray,
+    cat_dec: np.ndarray,
+    cat_valid_flux: np.ndarray,
+    ra: float,
+    dec: float,
+    cutout_size: int,
+) -> pd.DataFrame:
+    """Pre-slice catalog rows to a conservative sky box around (ra, dec)."""
+    half_arcsec = float(cutout_size) * 0.12 + 4.0
+    d_dec = half_arcsec / 3600.0
+    d_ra = d_dec / max(float(np.cos(np.deg2rad(dec))), 0.1)
+    delta_ra = np.abs((cat_ra - ra + 180.0) % 360.0 - 180.0)
+    mask = (delta_ra <= d_ra) & (np.abs(cat_dec - dec) <= d_dec) & cat_valid_flux
+    return cat_df.loc[mask].copy().reset_index(drop=True)
+
+
 def _process_single_target_worker(bundle: Dict[str, Any]) -> Dict[str, Any]:
     """
     Worker function executed in an isolated process on a single CPU core.
@@ -266,7 +293,9 @@ def _process_single_target_worker(bundle: Dict[str, Any]) -> Dict[str, Any]:
         meta_df = bundle["meta_df"]
         gwcs_list = bundle["gwcs_list"]
         cat_df = bundle["cat_df"]
-        epsf_model = bundle["epsf_model"]
+        epsf_model = bundle.get("epsf_model")
+        if epsf_model is None:
+            epsf_model = _WORKER_EPSF_MODEL
         flux_col = bundle["flux_col"]
         mag_col = bundle["mag_col"]
         model_bkg = bundle["model_bkg"]
@@ -277,11 +306,11 @@ def _process_single_target_worker(bundle: Dict[str, Any]) -> Dict[str, Any]:
 
         # Filter empty / out-of-bounds exposures
         keep = meta_df["in_bounds"].values
-        cube = cube[:, keep]
+        cube = tuple(p[keep] for p in cube)
         meta_df = meta_df[keep].reset_index(drop=True)
         gwcs_list = [item for item, kp in zip(gwcs_list, keep) if kp]
 
-        nt = cube.shape[1]
+        nt = cube[0].shape[0]
         target_logger.info(f"Retained {nt} valid in-bounds exposures.")
         if nt == 0:
             target_logger.warning("Target is out of bounds for all provided exposures. Skipping.")
@@ -404,7 +433,7 @@ def _process_single_target_worker(bundle: Dict[str, Any]) -> Dict[str, Any]:
                 target_idx=target_idx,
                 epsf_model=epsf_model,
                 output_png=figure_path,
-                dq_3d=cube[2] if cube.shape[0] > 2 else None,
+                dq_3d=cube[2] if len(cube) > 2 else None,
             )
             target_logger.info("Diagnostic figure saved.")
 
@@ -672,7 +701,7 @@ def extract_batch_lightcurves(
     )
     log.info(f"Completed batch cutouts in {time.time() - t0_cutouts:.2f}s.")
 
-    # 8. Prepare Target Worker Bundles
+    # 8. Precompute catalog sky arrays & dispatch via bounded sliding window
     meta_base: Dict[str, Any] = {
         "MISSION": "Roman",
         "TELESCOP": "Roman",
@@ -690,11 +719,20 @@ def extract_batch_lightcurves(
     if exec_plan is not None:
         meta_base["EXECPLAN"] = exec_plan
 
-    worker_bundles = []
-    for idx, t_info in enumerate(pending_targets):
+    cat_ra = cat_df["ra"].to_numpy(dtype=np.float64)
+    cat_dec = cat_df["dec"].to_numpy(dtype=np.float64)
+    if flux_col in cat_df.columns:
+        flux_vals = cat_df[flux_col].to_numpy()
+        cat_valid_flux = np.isfinite(flux_vals) & (flux_vals > 0)
+    else:
+        cat_valid_flux = np.ones(len(cat_df), dtype=bool)
+
+    def _build_bundle(idx: int) -> Dict[str, Any]:
+        t_info = pending_targets[idx]
         tid = str(t_info["target_id"])
         t_ra = float(t_info["ra"])
         t_dec = float(t_info["dec"])
+        csize = int(t_info["cutout_size"])
         out_fits = os.path.join(
             base_out,
             build_output_filename(
@@ -733,20 +771,27 @@ def extract_batch_lightcurves(
         )
 
         meta_df_t = metadatas[idx].copy()
-        # Convert mid_time to numerical JD (preserving NaN for failed frames)
         meta_df_t["mid_time"] = coerce_mid_time_to_jd(meta_df_t["mid_time"])
+        cat_slice = _slice_catalog_for_target(
+            cat_df, cat_ra, cat_dec, cat_valid_flux, t_ra, t_dec, csize
+        )
+        cube_t = cutout_cubes[idx]
+        gwcs_t = gwcsss[idx]
+        # Release parent references immediately so memory drops as targets finish
+        cutout_cubes[idx] = None
+        metadatas[idx] = None
+        gwcsss[idx] = None
 
-        bundle = {
+        return {
             "target_id": tid,
-            "ra": float(t_info["ra"]),
-            "dec": float(t_info["dec"]),
-            "cutout_size": int(t_info["cutout_size"]),
+            "ra": t_ra,
+            "dec": t_dec,
+            "cutout_size": csize,
             "plot_flag": int(t_info["plot_flag"]),
-            "cube": cutout_cubes[idx],
+            "cube": cube_t,
             "meta_df": meta_df_t,
-            "gwcs_list": gwcsss[idx],
-            "cat_df": cat_df,
-            "epsf_model": epsf_model,
+            "gwcs_list": gwcs_t,
+            "cat_df": cat_slice,
             "flux_col": flux_col,
             "mag_col": mag_col,
             "model_bkg": model_bkg,
@@ -758,33 +803,57 @@ def extract_batch_lightcurves(
             "log_file_path": out_log,
             "figure_path": out_fig,
         }
-        worker_bundles.append(bundle)
 
-    # 9. Parallel Single-CPU Worker Pool Dispatch
+    # 9. Parallel Single-CPU Worker Pool Dispatch (bounded sliding window)
+    n_pending = len(pending_targets)
+    max_in_flight = max(1, 2 * n_extract_workers)
     log.info(
-        f"Dispatching {len(worker_bundles):,} targets to {n_extract_workers} "
-        f"single-CPU worker processes..."
+        f"Dispatching {n_pending:,} targets to {n_extract_workers} "
+        f"single-CPU worker processes (in-flight window={max_in_flight})..."
     )
     t0_fit = time.time()
     success_count = 0
     fail_count = 0
 
-    with ProcessPoolExecutor(max_workers=n_extract_workers) as executor:
-        futures = {executor.submit(_process_single_target_worker, b): b["target_id"] for b in worker_bundles}
-        for future in as_completed(futures):
-            tid = futures[future]
-            try:
-                res = future.result()
-                if res.get("status") == "success":
-                    success_count += 1
-                elif res.get("status", "").startswith("skipped"):
-                    log.warning(f"Target {tid}: {res.get('status')}")
-                else:
+    pending_iter = iter(range(n_pending))
+    in_flight: Dict[Any, str] = {}
+
+    with ProcessPoolExecutor(
+        max_workers=n_extract_workers,
+        initializer=_init_batch_worker,
+        initargs=(epsf_model,),
+    ) as executor:
+        for _ in range(min(max_in_flight, n_pending)):
+            idx = next(pending_iter, None)
+            if idx is not None:
+                bundle = _build_bundle(idx)
+                fut = executor.submit(_process_single_target_worker, bundle)
+                in_flight[fut] = bundle["target_id"]
+                del bundle
+
+        while in_flight:
+            done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+            for future in done:
+                tid = in_flight.pop(future)
+                try:
+                    res = future.result()
+                    if res.get("status") == "success":
+                        success_count += 1
+                    elif res.get("status", "").startswith("skipped"):
+                        log.warning(f"Target {tid}: {res.get('status')}")
+                    else:
+                        fail_count += 1
+                        log.error(f"Target {tid} extraction failed: {res.get('error', 'unknown error')}")
+                except Exception as exc:
                     fail_count += 1
-                    log.error(f"Target {tid} extraction failed: {res.get('error', 'unknown error')}")
-            except Exception as exc:
-                fail_count += 1
-                log.error(f"Target {tid} generated worker exception: {exc}")
+                    log.error(f"Target {tid} generated worker exception: {exc}")
+
+                nxt = next(pending_iter, None)
+                if nxt is not None:
+                    bundle = _build_bundle(nxt)
+                    nfut = executor.submit(_process_single_target_worker, bundle)
+                    in_flight[nfut] = bundle["target_id"]
+                    del bundle
 
     t_fit_elapsed = time.time() - t0_fit
     total_elapsed = time.time() - t0_batch

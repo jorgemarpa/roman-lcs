@@ -24,7 +24,9 @@ from astropy.coordinates import SkyCoord
 
 from .utils import (
     convert_abmag_to_l2_flux,
+    convert_instmag_to_abmag,
     convert_instmag_to_l2_flux,
+    convert_l2_flux_to_abmag,
     convert_l4_flux_to_l2,
 )
 
@@ -643,6 +645,25 @@ def normalize_catalog(
             inst_errs = out[err_col_name].to_numpy(dtype=np.float64) if err_col_name in out.columns else None
             conv = convert_instmag_to_l2_flux(inst_vals, inst_mag_err=inst_errs, meta=eff_phot_meta)
             _assign_flux_columns(out, band, conv)
+            if f"{band}_ab_mag" not in out.columns:
+                ab_conv = convert_instmag_to_abmag(inst_vals, inst_mag_err=inst_errs, meta=eff_phot_meta)
+                if isinstance(ab_conv, tuple):
+                    out[f"{band}_ab_mag"] = ab_conv[0]
+                    if include_errors:
+                        out[f"{band}_ab_mag_err"] = ab_conv[1]
+                else:
+                    out[f"{band}_ab_mag"] = ab_conv
+        elif f"{band}_flux" in out.columns and f"{band}_ab_mag" not in out.columns:
+            flux_vals = out[f"{band}_flux"].to_numpy(dtype=np.float64)
+            flux_err_col_name = f"{band}_flux_err"
+            flux_errs = out[flux_err_col_name].to_numpy(dtype=np.float64) if flux_err_col_name in out.columns else None
+            ab_conv = convert_l2_flux_to_abmag(flux_vals, flux_err_dn_s=flux_errs, meta=eff_phot_meta)
+            if isinstance(ab_conv, tuple):
+                out[f"{band}_ab_mag"] = ab_conv[0]
+                if include_errors:
+                    out[f"{band}_ab_mag_err"] = ab_conv[1]
+            else:
+                out[f"{band}_ab_mag"] = ab_conv
 
     if keep_extra:
         for col in raw_df.columns:

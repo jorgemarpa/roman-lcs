@@ -108,7 +108,15 @@ def test_load_xym_catalog_and_sentinel_masking(tmp_path):
     assert np.isnan(df["f087_inst_mag"].iloc[0])
     assert np.isclose(df["f213_inst_mag"].iloc[1], -6.9525)
     assert np.isclose(df["f087_inst_mag"].iloc[1], -6.9553)
-    assert "f146_ab_mag" not in df.columns
+    from roman_lcs.utils import convert_instmag_to_abmag
+
+    expected_ab0, expected_ab_err0 = convert_instmag_to_abmag(-7.5443, inst_mag_err=0.0159)
+    assert "f146_ab_mag" in df.columns
+    assert "f146_ab_mag_err" in df.columns
+    assert np.isclose(df["f146_ab_mag"].iloc[0], expected_ab0)
+    assert np.isclose(df["f146_ab_mag_err"].iloc[0], expected_ab_err0)
+    assert np.isnan(df["f213_ab_mag"].iloc[0])
+    assert np.isnan(df["f087_ab_mag"].iloc[0])
     assert "f146_flux" in df.columns
     assert "f146_flux_err" in df.columns
     assert np.isclose(df["f146_flux"].iloc[0], 10.0 ** (-0.4 * (-7.5443)))
@@ -136,6 +144,41 @@ def test_convert_instmag_to_l2_flux_variants():
     f_zp = convert_instmag_to_l2_flux(-7.5, zeropoint_ab=27.0, meta=phot_meta)
     from roman_lcs.utils import convert_abmag_to_l2_flux
     assert np.isclose(f_zp, convert_abmag_to_l2_flux(19.5, meta=phot_meta))
+
+
+def test_convert_l2_flux_and_instmag_to_abmag():
+    from roman_lcs import (
+        convert_abmag_to_l2_flux,
+        convert_instmag_to_abmag,
+        convert_l2_flux_to_abmag,
+    )
+
+    phot_meta = {"conversion_megajanskys": 0.20976277, "pixel_area": 2.7199976e-13}
+
+    # Exact round-trip: AB mag -> L2 flux (DN/s) -> AB mag
+    ab_in = np.array([18.5, 21.25, 24.0])
+    ab_err_in = np.array([0.01, 0.03, 0.10])
+    flx, flx_err = convert_abmag_to_l2_flux(ab_in, ab_mag_err=ab_err_in, meta=phot_meta)
+    ab_out, ab_err_out = convert_l2_flux_to_abmag(flx, flux_err_dn_s=flx_err, meta=phot_meta)
+    assert np.allclose(ab_out, ab_in)
+    assert np.allclose(ab_err_out, ab_err_in)
+
+    # Non-positive flux yields NaN
+    nan_mag = convert_l2_flux_to_abmag(0.0, meta=phot_meta)
+    assert isinstance(nan_mag, float) and np.isnan(nan_mag)
+
+    # Instrumental mag -> AB mag via L2 photometry metadata
+    inst_in = -2.5 * np.log10(flx)
+    ab_from_inst, err_from_inst = convert_instmag_to_abmag(
+        inst_in, inst_mag_err=ab_err_in, meta=phot_meta
+    )
+    assert np.allclose(ab_from_inst, ab_in)
+    assert np.allclose(err_from_inst, ab_err_in)
+
+    # Instrumental mag -> AB mag via explicit zeropoint_ab (scalar + error)
+    ab_zp, err_zp = convert_instmag_to_abmag(-7.5, inst_mag_err=0.02, zeropoint_ab=27.0)
+    assert isinstance(ab_zp, float) and np.isclose(ab_zp, 19.5)
+    assert isinstance(err_zp, float) and np.isclose(err_zp, 0.02)
 
 
 def test_load_mast_l4_catalog_via_asdf_pattern():
