@@ -7,6 +7,8 @@ nav:
       - "PRF Modeling": prf.md
       - "I/O Utilities": io.md
       - "General Utilities": utils.md
+  - Tutorials:
+      - "Commissioning & Real Data Light Curves": tutorial-com-lc.ipynb
 
 extra:
   social:

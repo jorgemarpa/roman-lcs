@@ -351,6 +351,36 @@ def find_l2_files(
         candidates = sorted(list(set(candidates)))
 
     if not candidates:
+        prodlist_dir = os.path.join(pid_dir, "l2_prodlists")
+        prod_candidates = [
+            os.path.join(prodlist_dir, f"products_l2_pid{int(pid):05d}_wfi{detector_int:02d}_{filter_clean}.csv"),
+            os.path.join(prodlist_dir, f"products_l2_pid{int(pid):05d}_wfi{detector_int:02d}_{filter_clean}.parquet"),
+        ]
+        for prod_path in prod_candidates:
+            if os.path.isfile(prod_path):
+                df_prod = pd.read_csv(prod_path) if prod_path.endswith(".csv") else pd.read_parquet(prod_path)
+                if "filename" in df_prod.columns and len(df_prod) > 0:
+                    if execution_plan is not None:
+                        ep_target = int(execution_plan)
+                        if "execution_plan" in df_prod.columns and df_prod["execution_plan"].notna().any():
+                            df_prod = df_prod[
+                                pd.to_numeric(df_prod["execution_plan"], errors="coerce") == ep_target
+                            ]
+                        else:
+                            ep_re = re.compile(rf"^r0*{int(pid):d}(\d{{2}})\d+")
+                            mask = [
+                                (m is None or int(m.group(1)) == ep_target)
+                                for m in (ep_re.match(os.path.basename(str(fn))) for fn in df_prod["filename"])
+                            ]
+                            df_prod = df_prod[mask]
+                    candidates = sorted(list(dict.fromkeys(str(f) for f in df_prod["filename"].tolist())))
+                    if candidates:
+                        log.info(
+                            f"Loaded {len(candidates)} precomputed L2 products (plan {execution_plan}) from {prod_path}"
+                        )
+                        break
+
+    if not candidates:
         if force_mast:
             log.info(
                 f"Querying MAST for L2 files (PID {pid}, plan {execution_plan}, "

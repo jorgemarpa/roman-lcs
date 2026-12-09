@@ -408,3 +408,35 @@ def test_extract_lightcurve_defines_pid_dir_for_plot(tmp_path):
     assert out_path.startswith(str(out_lc_dir))
     mock_plot.assert_called_once()
     assert mock_plot.call_args.kwargs["output_png"].startswith(str(pid_root / "figures" / "sca02"))
+
+
+def test_find_l2_files_loads_precomputed_l2_prodlists_and_filters_plan(tmp_path):
+    """find_l2_files loads l2_prodlists CSV/Parquet and filters by execution_plan without querying MAST."""
+    import pandas as pd
+    from unittest.mock import patch
+
+    from roman_lcs.scripts import extract_lightcurve as el
+
+    prod_dir = tmp_path / "pid01055" / "l2_prodlists"
+    prod_dir.mkdir(parents=True)
+    csv_path = prod_dir / "products_l2_pid01055_wfi02_f146.csv"
+    pd.DataFrame(
+        {
+            "filename": [
+                "r0105501001001004001_0001_wfi02_f146_cal.asdf",
+                "r0105502001001007001_0001_wfi02_f146_cal.asdf",
+            ],
+            "execution_plan": [1, 2],
+        }
+    ).to_csv(csv_path, index=False)
+
+    with patch.object(el, "query_mast_files", side_effect=AssertionError("Should not query MAST")):
+        files_ep1 = el.find_l2_files(
+            pid=1055, detector_int=2, filter_name="F146", data_dir=str(tmp_path), execution_plan=1, force_mast=True
+        )
+        files_ep2 = el.find_l2_files(
+            pid=1055, detector_int=2, filter_name="F146", data_dir=str(tmp_path), execution_plan=2, force_mast=False
+        )
+
+    assert files_ep1 == ["r0105501001001004001_0001_wfi02_f146_cal.asdf"]
+    assert files_ep2 == ["r0105502001001007001_0001_wfi02_f146_cal.asdf"]
