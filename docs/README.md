@@ -123,32 +123,36 @@ gwcs_list = [g for g, k in zip(gwcs_list, keep) if k]
 cat_df = load_catalog(pid=1055, detector=2, filter_name="F146", l2_files=l2_files, mission=mission)
 epsf_model, _ = load_epsf("roman_epsf_pid1055_wfi02_f146_global.fits")
 
-# 3. Initialize LCExtractor and fit PRF + aperture (+ optional DIA) photometry
+# 3. Initialize LCExtractor with DQ masking and fit PRF + aperture (+ optional DIA / DUMO)
 extractor = LCExtractor(
     time=meta_df["mid_time"].to_numpy(),
     flux=cube[0], flux_err=cube[1],
     ra=..., dec=..., sources=cat_df, column=..., row=..., wcs=gwcs_list,
     sources_flux_column="f146_flux", sources_mag_column="f146_ab_mag",
+    dq=cube[2], dumo=cube[3], dq_mask="soft",
 )
 extractor.prf_model = PhotutilsPSFAdapter(epsf_model)
-extractor.fit_prf_photometry(targets=[0], model_bkg=True, do_aperture=True, aperture_radius=[3.0], fit_offsets=True, do_dia=True)
+extractor.fit_prf_photometry(
+    targets=[0], model_bkg=True, do_aperture=True, aperture_radius=[3.0],
+    fit_offsets=True, do_dia=True, use_dumo=True,
+)
 write_lightcurve_fits(extractor.lcs[0], output_path="target_lc.fits", meta=extractor.meta, cadenceno=extractor.cadenceno)
 ```
 
 #### Command-Line Tools
 
 ```bash
-# Single target extraction (with diagnostic plot and DIA)
+# Single target extraction (with diagnostic plot, DIA, and data + dumo)
 roman-lc-extract \
     --ra 250.3565 --dec 36.4925 \
     --pid 1055 --filter F146 --detector 2 \
-    --execution-plan 1 --do-dia --plot
+    --execution-plan 1 --do-dia --use-dumo --plot
 
 # Batch extraction over a target list (local or SMDC cluster)
 roman-lc-extract-batch \
     -f targets_pid01055_sca02_batch0001.txt \
     --pid 1055 --filter F146 --detector 2 \
-    --execution-plan 1 -j 8 --n-cutout-workers 8 --do-dia
+    --execution-plan 1 -j 8 --n-cutout-workers 8 --do-dia --use-dumo
 ```
 
 #### Diagnostic Light Curve Example
@@ -168,11 +172,11 @@ An example diagnostic summary from `ROMCOM` (`PID 1055`, `WFI02`, `F146`, 720 ca
 ## Output FITS Data Structure
 
 The generated FITS files contain:
-- **`PRIMARY` Header**: Comprehensive metadata including target coordinates (RA, Dec), SCA ID, filter, observing program, cadence count, and pipeline version.
+- **`PRIMARY` Header**: Comprehensive metadata including target coordinates (RA, Dec), SCA ID, filter, observing program, cadence count, pipeline version, precision metrics (`CDPP_PSF`/`RMS_PSF`, `CDPP_PSD`/`RMS_PSD`), and when `use_dumo=True` (`USE_DUMO = T`, `DQ_MODE`), `CDPP_DPF`/`RMS_DPF` and `CDPP_DPD`/`RMS_DPD`.
 - **`EXT 1` (Binary Table)**: Time-series photometry columns:
   - `TIME`: Barycentric Julian Date / frame epoch
-  - `PSF_FLUX`, `PSF_FLUX_ERR`: Optimal PRF-fitted flux and uncertainty
-  - `APERTURE_*_FLUX`, `APERTURE_*_FLUX_ERR`: Aperture fluxes across configured radii
+  - `PSF_FLUX`, `PSF_FLUX_ERR`: Optimal PRF-fitted flux and uncertainty (plus `PSF_DIA_*`, `DUMO_PSF_*`, and `DUMO_PSF_DIA_*` when enabled)
+  - `AP_*_FLUX`, `AP_*_FLUX_ERR`: Aperture fluxes across configured radii (plus `DUMO_AP_*` when `use_dumo=True`)
   - `CROWDSAP`: Crowding metric (ratio of target flux to total flux in aperture)
   - `FLFRCSAP`: PRF flux fraction enclosed within the aperture mask
   - `CENTROID_X`, `CENTROID_Y`: Fitted sub-pixel centroid coordinates
