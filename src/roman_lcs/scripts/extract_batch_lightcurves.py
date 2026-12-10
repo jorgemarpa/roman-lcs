@@ -29,6 +29,7 @@ import astropy.units as u
 import numpy as np
 import pandas as pd
 from astropy.coordinates import SkyCoord
+from tqdm.auto import tqdm
 from roman_cuts.com import make_cutout
 from roman_cuts.com.io import _get_default_mission, _open_asdf
 from roman_epsf import fetch_crds_epsf, load_crds_epsf, load_epsf
@@ -111,6 +112,12 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Whether to also run Difference Image Analysis (DIA) photometry via blotblob.",
+    )
+    parser.add_argument(
+        "--use-dumo",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Whether to also run data + dumo extraction (appended with dumo_ prefix).",
     )
     parser.add_argument(
         "--catalog",
@@ -301,6 +308,7 @@ def _process_single_target_worker(bundle: Dict[str, Any]) -> Dict[str, Any]:
         model_bkg = bundle["model_bkg"]
         fit_offsets = bundle["fit_offsets"]
         do_dia = bundle.get("do_dia", False)
+        use_dumo = bundle.get("use_dumo", False)
         aperture_radii = bundle["aperture_radii"]
         meta_base = bundle["meta_base"]
 
@@ -409,8 +417,11 @@ def _process_single_target_worker(bundle: Dict[str, Any]) -> Dict[str, Any]:
             sources_flux_column=flux_col if flux_col in cutout_sources.columns else "flux",
             sources_mag_column=mag_col if mag_col in cutout_sources.columns else "mag",
             dithered=True,
+            dq=cube[2] if len(cube) > 2 else None,
+            dumo=cube[3] if len(cube) > 3 else None,
         )
         extractor.prf_model = psf_adapter
+        extractor.quiet = True
 
         # Run photometry
         target_logger.info("Fitting PRF and aperture photometry...")
@@ -422,6 +433,7 @@ def _process_single_target_worker(bundle: Dict[str, Any]) -> Dict[str, Any]:
             do_aperture=True,
             aperture_radius=aperture_radii,
             do_dia=do_dia,
+            use_dumo=use_dumo,
         )
 
         # Save light curve FITS
@@ -535,6 +547,7 @@ def extract_batch_lightcurves(
     max_targets: Optional[int] = None,
     overwrite: bool = False,
     do_dia: bool = False,
+    use_dumo: bool = False,
     mast_l2: bool = False,
     env_file: Optional[str] = None,
     smdc: bool = False,
@@ -812,6 +825,7 @@ def extract_batch_lightcurves(
             "model_bkg": model_bkg,
             "fit_offsets": fit_offsets,
             "do_dia": do_dia,
+            "use_dumo": use_dumo,
             "aperture_radii": aperture_radii,
             "meta_base": meta_base,
             "output_fits_path": out_fits,
@@ -846,29 +860,31 @@ def extract_batch_lightcurves(
                 in_flight[fut] = bundle["target_id"]
                 del bundle
 
-        while in_flight:
-            done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
-            for future in done:
-                tid = in_flight.pop(future)
-                try:
-                    res = future.result()
-                    if res.get("status") == "success":
-                        success_count += 1
-                    elif res.get("status", "").startswith("skipped"):
-                        log.warning(f"Target {tid}: {res.get('status')}")
-                    else:
+        with tqdm(total=n_pending, desc="Extracting light curves", unit="target") as pbar:
+            while in_flight:
+                done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                for future in done:
+                    tid = in_flight.pop(future)
+                    try:
+                        res = future.result()
+                        if res.get("status") == "success":
+                            success_count += 1
+                        elif res.get("status", "").startswith("skipped"):
+                            log.warning(f"Target {tid}: {res.get('status')}")
+                        else:
+                            fail_count += 1
+                            log.error(f"Target {tid} extraction failed: {res.get('error', 'unknown error')}")
+                    except Exception as exc:
                         fail_count += 1
-                        log.error(f"Target {tid} extraction failed: {res.get('error', 'unknown error')}")
-                except Exception as exc:
-                    fail_count += 1
-                    log.error(f"Target {tid} generated worker exception: {exc}")
+                        log.error(f"Target {tid} generated worker exception: {exc}")
+                    pbar.update(1)
 
-                nxt = next(pending_iter, None)
-                if nxt is not None:
-                    bundle = _build_bundle(nxt)
-                    nfut = executor.submit(_process_single_target_worker, bundle)
-                    in_flight[nfut] = bundle["target_id"]
-                    del bundle
+                    nxt = next(pending_iter, None)
+                    if nxt is not None:
+                        bundle = _build_bundle(nxt)
+                        nfut = executor.submit(_process_single_target_worker, bundle)
+                        in_flight[nfut] = bundle["target_id"]
+                        del bundle
 
     t_fit_elapsed = time.time() - t0_fit
     total_elapsed = time.time() - t0_batch
@@ -909,6 +925,7 @@ def main() -> None:
         max_targets=args.max_targets,
         overwrite=args.overwrite,
         do_dia=args.do_dia,
+        use_dumo=args.use_dumo,
         mast_l2=args.mast_l2,
         env_file=args.env_file,
         smdc=args.smdc,

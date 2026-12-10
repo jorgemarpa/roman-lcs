@@ -102,6 +102,12 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
         help="Whether to also run Difference Image Analysis (DIA) photometry via blotblob.",
     )
     parser.add_argument(
+        "--use-dumo",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Whether to also run data + dumo extraction (appended with dumo_ prefix).",
+    )
+    parser.add_argument(
         "--catalog",
         type=str,
         default=None,
@@ -971,6 +977,7 @@ def extract_lightcurve(
     plot: bool = False,
     to_s3: bool = False,
     do_dia: bool = False,
+    use_dumo: bool = False,
     execution_plan: int = 1,
     **kwargs: Any,
 ) -> str:
@@ -1192,6 +1199,8 @@ def extract_lightcurve(
         sources_flux_column=flux_col if flux_col in cutout_sources.columns else "flux",
         sources_mag_column=mag_col if mag_col in cutout_sources.columns else "mag",
         dithered=True,
+        dq=cube[2] if len(cube) > 2 else None,
+        dumo=cube[3] if len(cube) > 3 else None,
     )
     extractor.prf_model = psf_adapter
 
@@ -1205,6 +1214,7 @@ def extract_lightcurve(
         do_aperture=True,
         aperture_radius=aperture_radii,
         do_dia=do_dia,
+        use_dumo=use_dumo,
     )
 
     pid_dir = resolve_pid_dir(pid, data_dir=data_dir)
@@ -1289,6 +1299,7 @@ def main() -> None:
             n_workers=args.n_workers,
             plot=args.plot,
             do_dia=args.do_dia,
+            use_dumo=args.use_dumo,
             execution_plan=args.execution_plan,
         )
     except Exception as e:

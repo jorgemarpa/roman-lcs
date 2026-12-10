@@ -36,6 +36,9 @@ def format_aperture_col_prefix(key: str) -> str:
     'AP_3PIX'
     """
     clean_key = key.strip()
+    if clean_key.startswith("dumo_aperture_"):
+        suffix = clean_key[len("dumo_aperture_"):].upper().replace(".", "_")
+        return f"DUMO_AP_{suffix}"
     if clean_key.startswith("aperture_"):
         suffix = clean_key[len("aperture_"):].upper().replace(".", "_")
         return f"AP_{suffix}"
@@ -57,24 +60,23 @@ def _get_short_aperture_id(key: str) -> str:
     >>> _get_short_aperture_id("aperture_10pix")
     '10P'
     """
-    is_dia = key.endswith("_dia")
-    base_key = key[:-4] if is_dia else key
+    is_dumo = key.startswith("dumo_")
+    norm_key = key[len("dumo_"):] if is_dumo else key
+    is_dia = norm_key.endswith("_dia")
+    base_key = norm_key[:-4] if is_dia else norm_key
     if base_key in ("aperture_snr", "snr"):
         short = "SND" if is_dia else "SNR"
-        return short
     elif base_key in ("aperture_iso", "isophote", "iso"):
-        return "ISD" if is_dia else "ISO"
+        short = "ISD" if is_dia else "ISO"
     elif base_key in ("aperture_opt", "optimal"):
-        return "OPD" if is_dia else "OP"
+        short = "OPD" if is_dia else "OP"
     elif base_key.startswith("aperture_") and base_key.endswith("pix"):
         num_part = base_key[len("aperture_"):-len("pix")].replace(".", "_")
-        if is_dia:
-            return f"{num_part[:2]}D".upper()
-        return f"{num_part}P"[:3].upper()
-    raw = base_key.replace("aperture_", "")
-    if is_dia:
-        return f"{raw[:2]}D".upper()
-    return raw[:3].upper()
+        short = f"{num_part[:2]}D".upper() if is_dia else f"{num_part}P"[:3].upper()
+    else:
+        raw = base_key.replace("aperture_", "")
+        short = f"{raw[:2]}D".upper() if is_dia else raw[:3].upper()
+    return f"D{short[:2]}" if is_dumo else short
 
 
 def write_lightcurve_fits(
@@ -259,49 +261,34 @@ def write_lightcurve_fits(
         fits.Column(name="TIME", format="D", unit="d", array=time_arr),
     ]
 
-    # PSF columns
-    if "psf" in lcs:
-        psf = lcs["psf"]
+    # PSF, DIA PSF, and DUMO PSF columns
+    for lc_key, col_pref in [
+        ("psf", "PSF"),
+        ("psf_dia", "PSF_DIA"),
+        ("dumo_psf", "DUMO_PSF"),
+        ("dumo_psf_dia", "DUMO_PSF_DIA"),
+    ]:
+        if lc_key not in lcs:
+            continue
+        psf = lcs[lc_key]
         if "flux" in psf:
-            cols.append(fits.Column(name="PSF_FLUX", format="E", unit="DN/s", array=np.asarray(psf["flux"], dtype=np.float32)))
+            cols.append(fits.Column(name=f"{col_pref}_FLUX", format="E", unit="DN/s", array=np.asarray(psf["flux"], dtype=np.float32)))
         if "flux_err" in psf:
-            cols.append(fits.Column(name="PSF_FLUX_ERR", format="E", unit="DN/s", array=np.asarray(psf["flux_err"], dtype=np.float32)))
+            cols.append(fits.Column(name=f"{col_pref}_FLUX_ERR", format="E", unit="DN/s", array=np.asarray(psf["flux_err"], dtype=np.float32)))
         if "chi2" in psf:
-            cols.append(fits.Column(name="PSF_CHI2", format="E", array=np.asarray(psf["chi2"], dtype=np.float32)))
+            cols.append(fits.Column(name=f"{col_pref}_CHI2", format="E", array=np.asarray(psf["chi2"], dtype=np.float32)))
         if "quality" in psf:
-            cols.append(fits.Column(name="PSF_QUALITY", format="J", array=np.asarray(psf["quality"], dtype=np.int32)))
+            cols.append(fits.Column(name=f"{col_pref}_QUALITY", format="J", array=np.asarray(psf["quality"], dtype=np.int32)))
         if "drow" in psf:
-            cols.append(fits.Column(name="PSF_DROW", format="E", unit="pix", array=np.asarray(psf["drow"], dtype=np.float32)))
+            cols.append(fits.Column(name=f"{col_pref}_DROW", format="E", unit="pix", array=np.asarray(psf["drow"], dtype=np.float32)))
         if "dcol" in psf:
-            cols.append(fits.Column(name="PSF_DCOL", format="E", unit="pix", array=np.asarray(psf["dcol"], dtype=np.float32)))
+            cols.append(fits.Column(name=f"{col_pref}_DCOL", format="E", unit="pix", array=np.asarray(psf["dcol"], dtype=np.float32)))
         if "row" in psf:
-            cols.append(fits.Column(name="PSF_ROW", format="D", unit="pix", array=np.asarray(psf["row"], dtype=np.float64)))
+            cols.append(fits.Column(name=f"{col_pref}_ROW", format="D", unit="pix", array=np.asarray(psf["row"], dtype=np.float64)))
         if "column" in psf:
-            cols.append(fits.Column(name="PSF_COL", format="D", unit="pix", array=np.asarray(psf["column"], dtype=np.float64)))
+            cols.append(fits.Column(name=f"{col_pref}_COL", format="D", unit="pix", array=np.asarray(psf["column"], dtype=np.float64)))
         if "fit_flag" in psf:
-            cols.append(fits.Column(name="PSF_FIT_FLAG", format="J", array=np.asarray(psf["fit_flag"], dtype=np.int32)))
-
-    # DIA PSF columns
-    if "psf_dia" in lcs:
-        psf_d = lcs["psf_dia"]
-        if "flux" in psf_d:
-            cols.append(fits.Column(name="PSF_DIA_FLUX", format="E", unit="DN/s", array=np.asarray(psf_d["flux"], dtype=np.float32)))
-        if "flux_err" in psf_d:
-            cols.append(fits.Column(name="PSF_DIA_FLUX_ERR", format="E", unit="DN/s", array=np.asarray(psf_d["flux_err"], dtype=np.float32)))
-        if "chi2" in psf_d:
-            cols.append(fits.Column(name="PSF_DIA_CHI2", format="E", array=np.asarray(psf_d["chi2"], dtype=np.float32)))
-        if "quality" in psf_d:
-            cols.append(fits.Column(name="PSF_DIA_QUALITY", format="J", array=np.asarray(psf_d["quality"], dtype=np.int32)))
-        if "drow" in psf_d:
-            cols.append(fits.Column(name="PSF_DIA_DROW", format="E", unit="pix", array=np.asarray(psf_d["drow"], dtype=np.float32)))
-        if "dcol" in psf_d:
-            cols.append(fits.Column(name="PSF_DIA_DCOL", format="E", unit="pix", array=np.asarray(psf_d["dcol"], dtype=np.float32)))
-        if "row" in psf_d:
-            cols.append(fits.Column(name="PSF_DIA_ROW", format="D", unit="pix", array=np.asarray(psf_d["row"], dtype=np.float64)))
-        if "column" in psf_d:
-            cols.append(fits.Column(name="PSF_DIA_COL", format="D", unit="pix", array=np.asarray(psf_d["column"], dtype=np.float64)))
-        if "fit_flag" in psf_d:
-            cols.append(fits.Column(name="PSF_DIA_FIT_FLAG", format="J", array=np.asarray(psf_d["fit_flag"], dtype=np.int32)))
+            cols.append(fits.Column(name=f"{col_pref}_FIT_FLAG", format="J", array=np.asarray(psf["fit_flag"], dtype=np.int32)))
 
     # Aperture columns & metadata for header
     ap_header_cards = []
@@ -322,44 +309,32 @@ def write_lightcurve_fits(
             pri_header["DIA_OSMP"] = (val_os, "BlotBlob reference scene oversampling factor")
             ap_header_cards.append(("DIA_OSMP", val_os, "BlotBlob reference scene oversampling factor"))
 
-    # Precision metrics for PSF light curve
-    if "psf" in lcs and "flux" in lcs["psf"]:
-        psf_flux = np.asarray(lcs["psf"]["flux"], dtype=np.float64)
-        if np.any(np.isfinite(psf_flux)):
-            try:
-                psf_metrics = compute_lightcurve_metrics(psf_flux, time=time_arr)
-                for m_key, fits_k, desc in [
-                    ("cdpp", "CDPP_PSF", "CDPP noise proxy for PSF"),
-                    ("rms", "RMS_PSF", "RMS scatter for PSF"),
-                    ("p2p", "P2P_PSF", "P2P scatter for PSF"),
-                    ("mad", "MAD_PSF", "MAD scatter for PSF"),
-                ]:
-                    val = float(psf_metrics[m_key])
-                    comment = f"[ppt] {desc}"
-                    pri_header[fits_k] = (val, comment)
-                    ap_header_cards.append((fits_k, val, comment))
-            except Exception as e:
-                log.warning(f"Failed to compute precision metrics for PSF: {e}")
+    pri_header["USE_DUMO"] = (any(k.startswith("dumo_") for k in lcs), "Whether data + dumo extraction was included")
 
-    # Precision metrics for DIA PSF light curve (psf_dia["flux"] already includes ref_flux baseline)
-    if "psf_dia" in lcs and "flux" in lcs["psf_dia"]:
-        psf_d = lcs["psf_dia"]
-        psf_d_flux = np.asarray(psf_d["flux"], dtype=np.float64)
-        if np.any(np.isfinite(psf_d_flux)):
-            try:
-                psf_d_metrics = compute_lightcurve_metrics(psf_d_flux, time=time_arr)
-                for m_key, fits_k, desc in [
-                    ("cdpp", "CDPP_PSD", "CDPP noise proxy for DIA PSF"),
-                    ("rms", "RMS_PSD", "RMS scatter for DIA PSF"),
-                    ("p2p", "P2P_PSD", "P2P scatter for DIA PSF"),
-                    ("mad", "MAD_PSD", "MAD scatter for DIA PSF"),
-                ]:
-                    val = float(psf_d_metrics[m_key])
-                    comment = f"[ppt] {desc}"
-                    pri_header[fits_k] = (val, comment)
-                    ap_header_cards.append((fits_k, val, comment))
-            except Exception as e:
-                log.warning(f"Failed to compute precision metrics for psf_dia: {e}")
+    # Precision metrics for PSF, DIA PSF, DUMO PSF, and DUMO DIA PSF light curves
+    for lc_key, card_sfx, label_txt in [
+        ("psf", "PSF", "PSF"),
+        ("psf_dia", "PSD", "DIA PSF"),
+        ("dumo_psf", "DPF", "DUMO PSF"),
+        ("dumo_psf_dia", "DPD", "DUMO DIA PSF"),
+    ]:
+        if lc_key in lcs and "flux" in lcs[lc_key]:
+            f_arr = np.asarray(lcs[lc_key]["flux"], dtype=np.float64)
+            if np.any(np.isfinite(f_arr)):
+                try:
+                    m_dict = compute_lightcurve_metrics(f_arr, time=time_arr)
+                    for m_key, fits_k, desc in [
+                        ("cdpp", f"CDPP_{card_sfx}", f"CDPP noise proxy for {label_txt}"),
+                        ("rms", f"RMS_{card_sfx}", f"RMS scatter for {label_txt}"),
+                        ("p2p", f"P2P_{card_sfx}", f"P2P scatter for {label_txt}"),
+                        ("mad", f"MAD_{card_sfx}", f"MAD scatter for {label_txt}"),
+                    ]:
+                        val = float(m_dict[m_key])
+                        comment = f"[ppt] {desc}"
+                        pri_header[fits_k] = (val, comment)
+                        ap_header_cards.append((fits_k, val, comment))
+                except Exception as e:
+                    log.warning(f"Failed to compute precision metrics for {lc_key}: {e}")
 
     ap_field_specs = [
         ("flux", "FLUX", "E", "DN/s"),
@@ -376,7 +351,11 @@ def write_lightcurve_fits(
     ]
 
     # Process all aperture types in deterministic order (aperture_snr first, then aperture_iso, then sorted circulars)
-    ap_keys = [k for k in lcs.keys() if k.startswith("aperture_") and k != "aperture_opt"]
+    ap_keys = [
+        k for k in lcs.keys()
+        if (k.startswith("aperture_") or k.startswith("dumo_aperture_"))
+        and k not in ("aperture_opt", "dumo_aperture_opt")
+    ]
     if "aperture_snr" in ap_keys and "aperture_iso" in ap_keys:
         if lcs["aperture_snr"] is lcs["aperture_iso"]:
             ap_keys.remove("aperture_iso")
@@ -615,62 +594,44 @@ def read_lightcurve_fits(
         time_arr = table_data["TIME"]
         lcs: Dict[str, Dict[str, Any]] = {}
 
-        # 1. PSF component
-        if "PSF_FLUX" in col_names:
-            lcs["psf"] = {
+        # 1a-1d. PSF, DIA PSF, DUMO PSF, and DUMO DIA PSF components
+        for lc_key, col_pref in [
+            ("psf", "PSF"),
+            ("psf_dia", "PSF_DIA"),
+            ("dumo_psf", "DUMO_PSF"),
+            ("dumo_psf_dia", "DUMO_PSF_DIA"),
+        ]:
+            if f"{col_pref}_FLUX" not in col_names:
+                continue
+            p_dict: Dict[str, Any] = {
                 "time": time_arr,
-                "flux": table_data["PSF_FLUX"],
-                "flux_err": table_data["PSF_FLUX_ERR"] if "PSF_FLUX_ERR" in col_names else None,
+                "flux": table_data[f"{col_pref}_FLUX"],
+                "flux_err": table_data[f"{col_pref}_FLUX_ERR"] if f"{col_pref}_FLUX_ERR" in col_names else None,
             }
-            if "PSF_CHI2" in col_names:
-                lcs["psf"]["chi2"] = table_data["PSF_CHI2"]
-            if "PSF_QUALITY" in col_names:
-                lcs["psf"]["quality"] = table_data["PSF_QUALITY"]
-            if "PSF_DROW" in col_names:
-                lcs["psf"]["drow"] = table_data["PSF_DROW"]
-            if "PSF_DCOL" in col_names:
-                lcs["psf"]["dcol"] = table_data["PSF_DCOL"]
-            if "PSF_ROW" in col_names:
-                lcs["psf"]["row"] = table_data["PSF_ROW"]
-            if "PSF_COL" in col_names:
-                lcs["psf"]["column"] = table_data["PSF_COL"]
-            if "PSF_FIT_FLAG" in col_names:
-                lcs["psf"]["fit_flag"] = table_data["PSF_FIT_FLAG"]
+            for col_sfx, fld in [
+                ("CHI2", "chi2"),
+                ("QUALITY", "quality"),
+                ("DROW", "drow"),
+                ("DCOL", "dcol"),
+                ("ROW", "row"),
+                ("COL", "column"),
+                ("FIT_FLAG", "fit_flag"),
+            ]:
+                if f"{col_pref}_{col_sfx}" in col_names:
+                    p_dict[fld] = table_data[f"{col_pref}_{col_sfx}"]
+            if lc_key == "psf_dia":
+                if "REF_PSF" in pri_header:
+                    p_dict["ref_flux"] = float(pri_header["REF_PSF"])
+                if "REFE_PSF" in pri_header:
+                    p_dict["ref_flux_err"] = float(pri_header["REFE_PSF"])
+                if "DIA_OSMP" in pri_header:
+                    p_dict["oversampling"] = int(pri_header["DIA_OSMP"])
+            lcs[lc_key] = p_dict
 
-        # 1b. DIA PSF component
-        if "PSF_DIA_FLUX" in col_names:
-            lcs["psf_dia"] = {
-                "time": time_arr,
-                "flux": table_data["PSF_DIA_FLUX"],
-                "flux_err": table_data["PSF_DIA_FLUX_ERR"] if "PSF_DIA_FLUX_ERR" in col_names else None,
-            }
-            if "PSF_DIA_CHI2" in col_names:
-                lcs["psf_dia"]["chi2"] = table_data["PSF_DIA_CHI2"]
-            if "PSF_DIA_QUALITY" in col_names:
-                lcs["psf_dia"]["quality"] = table_data["PSF_DIA_QUALITY"]
-            if "PSF_DIA_DROW" in col_names:
-                lcs["psf_dia"]["drow"] = table_data["PSF_DIA_DROW"]
-            if "PSF_DIA_DCOL" in col_names:
-                lcs["psf_dia"]["dcol"] = table_data["PSF_DIA_DCOL"]
-            if "PSF_DIA_ROW" in col_names:
-                lcs["psf_dia"]["row"] = table_data["PSF_DIA_ROW"]
-            if "PSF_DIA_COL" in col_names:
-                lcs["psf_dia"]["column"] = table_data["PSF_DIA_COL"]
-            if "PSF_DIA_FIT_FLAG" in col_names:
-                lcs["psf_dia"]["fit_flag"] = table_data["PSF_DIA_FIT_FLAG"]
-            if "REF_PSF" in pri_header:
-                lcs["psf_dia"]["ref_flux"] = float(pri_header["REF_PSF"])
-            if "REFE_PSF" in pri_header:
-                lcs["psf_dia"]["ref_flux_err"] = float(pri_header["REFE_PSF"])
-            if "DIA_OSMP" in pri_header:
-                lcs["psf_dia"]["oversampling"] = int(pri_header["DIA_OSMP"])
-
-        # 2. Discover aperture prefixes from columns
-        # Column format: AP_<SUFFIX>_<METRIC>
+        # 2. Discover aperture prefixes from columns (AP_* and DUMO_AP_*)
         aperture_prefixes = set()
         for c in col_names:
-            if c.startswith("AP_") and c.endswith("_FLUX"):
-                # e.g., AP_OPT_FLUX -> AP_OPT
+            if (c.startswith("AP_") or c.startswith("DUMO_AP_")) and c.endswith("_FLUX"):
                 prefix = c[:-len("_FLUX")]
                 aperture_prefixes.add(prefix)
 
@@ -686,9 +647,12 @@ def read_lightcurve_fits(
 
         # 4. Reconstruct aperture dictionaries
         for prefix in sorted(aperture_prefixes):
-            # Convert AP_ISO / AP_OPT -> aperture_iso, AP_3PIX -> aperture_3pix
-            suffix = prefix[len("AP_"):].lower()
-            ap_key = "aperture_iso" if suffix in ("iso", "opt") else f"aperture_{suffix}"
+            if prefix.startswith("DUMO_AP_"):
+                suffix = prefix[len("DUMO_AP_"):].lower()
+                ap_key = "dumo_aperture_iso" if suffix in ("iso", "opt") else f"dumo_aperture_{suffix}"
+            else:
+                suffix = prefix[len("AP_"):].lower()
+                ap_key = "aperture_iso" if suffix in ("iso", "opt") else f"aperture_{suffix}"
 
             ap_dict: Dict[str, Any] = {
                 "time": time_arr,
