@@ -31,7 +31,7 @@ import pandas as pd
 from astropy.coordinates import SkyCoord
 from roman_cuts.com import make_cutout
 from roman_cuts.com.io import _get_default_mission, _open_asdf
-from roman_epsf import load_epsf
+from roman_epsf import fetch_crds_epsf, load_crds_epsf, load_epsf
 
 from roman_lcs import LCExtractor, PhotutilsPSFAdapter
 from roman_lcs.catalog import format_coord_id, load_catalog
@@ -122,7 +122,7 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
         "--epsf",
         type=str,
         default=None,
-        help="Dedicated path to photutils ePSF model FITS file.",
+        help="Dedicated path to photutils ePSF model FITS file, or 'crds' to fetch from Roman CRDS.",
     )
     parser.add_argument(
         "--image-list",
@@ -239,7 +239,7 @@ _WORKER_EPSF_MODEL = None
 
 
 def _init_batch_worker(epsf_model: Any) -> None:
-    """Store shared ePSF model once per worker process to avoid per-target pickling."""
+    """Store shared ePSF model (ImagePSF or pre-sliced GriddedPSFModel) once per worker."""
     global _WORKER_EPSF_MODEL
     _WORKER_EPSF_MODEL = epsf_model
 
@@ -317,7 +317,16 @@ def _process_single_target_worker(bundle: Dict[str, Any]) -> Dict[str, Any]:
             fh.close()
             return {"target_id": target_id, "status": "skipped_out_of_bounds", "nt": 0, "elapsed": time.time() - t_start}
 
-        # Adapt ePSF model
+        # Adapt ePSF model (interpolate 2D ImagePSF at target position if given a GriddedPSFModel)
+        from photutils.psf import GriddedPSFModel
+
+        if isinstance(epsf_model, GriddedPSFModel):
+            pos_xy = None
+            if "input_position_original" in meta_df.columns and len(meta_df) > 0:
+                pts = [p for p in meta_df["input_position_original"] if p is not None and np.all(np.isfinite(p))]
+                if pts:
+                    pos_xy = (float(np.mean([p[0] for p in pts])), float(np.mean([p[1] for p in pts])))
+            epsf_model, _ = load_crds_epsf(epsf_model, position=pos_xy, gridded=False)
         psf_adapter = PhotutilsPSFAdapter(epsf_model)
 
         # Filter catalog sources within cutout footprint
@@ -646,22 +655,28 @@ def extract_batch_lightcurves(
 
     exec_plan = extract_exec_plan_from_asdf_names(l2_files)
 
-    # 5. Load Global ePSF Model Once
-    if epsf is not None and os.path.isfile(epsf):
-        epsf_path = os.path.abspath(epsf)
-    else:
-        epsf_path = find_epsf_path(
-            pid=pid,
-            detector_int=det_int,
-            filter_name=filter_upper,
-            data_dir=data_dir,
-        )
-    log.info(f"Loading global ePSF model from {epsf_path}...")
-    epsf_model, _ = load_epsf(epsf_path)
-
-    # 6. Read reference photometric zero point & load standardized source catalog once
+    # 5. Load Reference Photometry & Global ePSF (or resolve CRDS ePSF ASDF)
     with _open_asdf(l2_files[0], mission=mission_obj) as af:
+        exp_meta = af["roman"]["meta"].get("exposure", {})
         phot_dict = dict(af["roman"]["meta"].get("photometry", {}))
+        ref_start_time = str(exp_meta["start_time"]) if exp_meta.get("start_time") is not None else None
+
+    if epsf is not None and epsf.strip().lower() == "crds":
+        epsf_path = str(fetch_crds_epsf(det_int, filter_upper, start_time=ref_start_time))
+        log.info(f"Pre-slicing Roman CRDS ePSF reference in parent: {epsf_path}")
+        epsf_model, _ = load_crds_epsf(epsf_path, gridded=True)
+    else:
+        if epsf is not None and os.path.isfile(epsf):
+            epsf_path = os.path.abspath(epsf)
+        else:
+            epsf_path = find_epsf_path(
+                pid=pid,
+                detector_int=det_int,
+                filter_name=filter_upper,
+                data_dir=data_dir,
+            )
+        log.info(f"Loading global ePSF model from {epsf_path}...")
+        epsf_model, _ = load_epsf(epsf_path)
 
     cat_df = load_catalog(
         source=catalog,
