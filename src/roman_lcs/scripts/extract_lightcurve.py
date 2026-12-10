@@ -25,7 +25,7 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from roman_cuts.com import make_cutout, query_mast_files
 from roman_cuts.com.io import _get_default_mission, _open_asdf
-from roman_epsf import load_epsf
+from roman_epsf import fetch_crds_epsf, load_crds_epsf, load_epsf
 
 from roman_lcs import LCExtractor, PhotutilsPSFAdapter
 from roman_lcs.catalog import (
@@ -111,7 +111,7 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
         "--epsf",
         type=str,
         default=None,
-        help="Dedicated path to photutils ePSF model FITS file.",
+        help="Dedicated path to photutils ePSF model FITS file, or 'crds' to fetch from Roman CRDS.",
     )
     parser.add_argument(
         "--image-list",
@@ -1070,18 +1070,33 @@ def extract_lightcurve(
         raise ValueError("Target coordinate is outside detector bounds for all provided exposures.")
 
     # 5. Load and adapt ePSF model
-    if epsf is not None:
-        if not os.path.isfile(epsf):
-            raise FileNotFoundError(f"ePSF model file not found: {epsf}")
-        resolved_epsf_path = os.path.abspath(epsf)
-        log.info(f"Loading ePSF model from {resolved_epsf_path}")
+    if epsf is not None and epsf.strip().lower() == "crds":
+        start_time = None
+        if "start_time" in meta_df.columns and len(meta_df) > 0:
+            st_val = meta_df["start_time"].iloc[0]
+            if st_val is not None and str(st_val).strip():
+                start_time = str(st_val)
+        pos_xy = None
+        if "input_position_original" in meta_df.columns and len(meta_df) > 0:
+            pts = [p for p in meta_df["input_position_original"] if p is not None and np.all(np.isfinite(p))]
+            if pts:
+                pos_xy = (float(np.mean([p[0] for p in pts])), float(np.mean([p[1] for p in pts])))
+        resolved_epsf_path = str(fetch_crds_epsf(det_int, filter_upper, start_time=start_time))
+        log.info(f"Loading CRDS ePSF model from {resolved_epsf_path} at position={pos_xy}")
+        epsf_model, _ = load_crds_epsf(resolved_epsf_path, position=pos_xy, gridded=False)
     else:
-        resolved_epsf_path = find_epsf_path(
-            pid=pid,
-            detector_int=det_int,
-            filter_name=filter_upper,
-        )
-    epsf_model, _ = load_epsf(resolved_epsf_path)
+        if epsf is not None:
+            if not os.path.isfile(epsf):
+                raise FileNotFoundError(f"ePSF model file not found: {epsf}")
+            resolved_epsf_path = os.path.abspath(epsf)
+            log.info(f"Loading ePSF model from {resolved_epsf_path}")
+        else:
+            resolved_epsf_path = find_epsf_path(
+                pid=pid,
+                detector_int=det_int,
+                filter_name=filter_upper,
+            )
+        epsf_model, _ = load_epsf(resolved_epsf_path)
     psf_adapter = PhotutilsPSFAdapter(epsf_model)
 
     # 6. Filter local catalog sources within cutout footprint

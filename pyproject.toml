@@ -23,6 +23,11 @@ dependencies = [
     "blotblob",
 ]
 
+[project.optional-dependencies]
+crds = [
+    "roman-epsf[crds]",
+]
+
 [project.scripts]
 roman-lc-extract = "roman_lcs.scripts.extract_lightcurve:main"
 roman-lc-extract-batch = "roman_lcs.scripts.extract_batch_lightcurves:main"
