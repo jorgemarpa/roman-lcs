@@ -108,6 +108,12 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
         help="Whether to also run data + dumo extraction (appended with dumo_ prefix).",
     )
     parser.add_argument(
+        "--s3",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Stream public L2 ASDFs directly from AWS S3 (auto-enabled in SMDC; disabled locally).",
+    )
+    parser.add_argument(
         "--catalog",
         type=str,
         default=None,
@@ -299,9 +305,35 @@ def find_l2_files(
     force_mast: bool = False,
     mission: Optional[Any] = None,
     execution_plan: int = 1,
+    use_s3: Optional[bool] = None,
 ) -> List[str]:
     """Find local L2 calibrated ASDF images matching observation parameters or query MAST."""
     filter_clean = filter_name.strip().lower()
+    if use_s3 is None:
+        use_s3 = os.environ.get("ROMAN_ENV", "").strip().lower() == "smdc"
+
+    def _rows_to_l2_paths(df_rows: pd.DataFrame) -> List[str]:
+        if len(df_rows) == 0 or "filename" not in df_rows.columns:
+            return []
+        filenames = [str(f) for f in df_rows["filename"].tolist()]
+        if not use_s3:
+            return sorted(list(dict.fromkeys(filenames)))
+        s3_col = df_rows["s3_uri"].tolist() if "s3_uri" in df_rows.columns else [None] * len(filenames)
+        acc_col = (
+            df_rows["access"].astype(str).str.strip().str.upper().tolist()
+            if "access" in df_rows.columns
+            else ["PUBLIC"] * len(filenames)
+        )
+        resolved: List[str] = []
+        for fn, s3_val, acc in zip(filenames, s3_col, acc_col):
+            if s3_val is not None and str(s3_val).startswith("s3://"):
+                resolved.append(str(s3_val))
+            elif acc == "PUBLIC":
+                resolved.append(f"s3://stpubdata/roman/public/{int(pid)}/L2/{os.path.basename(fn)}")
+            else:
+                resolved.append(fn)
+        return sorted(list(dict.fromkeys(resolved)))
+
     candidates = []
 
     pid_dir = resolve_pid_dir(pid, data_dir=data_dir)
@@ -379,7 +411,7 @@ def find_l2_files(
                                 for m in (ep_re.match(os.path.basename(str(fn))) for fn in df_prod["filename"])
                             ]
                             df_prod = df_prod[mask]
-                    candidates = sorted(list(dict.fromkeys(str(f) for f in df_prod["filename"].tolist())))
+                    candidates = _rows_to_l2_paths(df_prod)
                     if candidates:
                         log.info(
                             f"Loaded {len(candidates)} precomputed L2 products (plan {execution_plan}) from {prod_path}"
@@ -407,7 +439,8 @@ def find_l2_files(
         )
         products_l2 = query_res[0] if isinstance(query_res, tuple) else query_res
         if products_l2 is not None and len(products_l2) > 0:
-            candidates = [str(f) for f in products_l2["filename"].tolist()]
+            df_mast = products_l2.to_pandas() if hasattr(products_l2, "to_pandas") else pd.DataFrame(products_l2)
+            candidates = _rows_to_l2_paths(df_mast)
 
     if not candidates:
         raise FileNotFoundError(
@@ -979,6 +1012,7 @@ def extract_lightcurve(
     do_dia: bool = False,
     use_dumo: bool = False,
     execution_plan: int = 1,
+    use_s3: Optional[bool] = None,
     **kwargs: Any,
 ) -> str:
     """
@@ -1022,6 +1056,7 @@ def extract_lightcurve(
             filter_name=filter_upper,
             max_files=max_files,
             execution_plan=execution_plan,
+            use_s3=use_s3,
         )
 
     # 2. Extract photometric calibration metadata and execution plan from L2 exposures
@@ -1301,6 +1336,7 @@ def main() -> None:
             do_dia=args.do_dia,
             use_dumo=args.use_dumo,
             execution_plan=args.execution_plan,
+            use_s3=args.s3,
         )
     except Exception as e:
         log.error(f"Extraction failed: {e}", exc_info=True)
