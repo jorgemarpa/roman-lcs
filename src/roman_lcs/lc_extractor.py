@@ -19,6 +19,7 @@ from astropy.visualization import simple_norm
 from astropy.wcs.wcsapi import HighLevelWCSWrapper
 from astropy.wcs.wcsapi.wrappers.base import BaseWCSWrapper
 from roman_cuts import RomanCuts
+from roman_epsf import RomanDQMask
 from scipy import ndimage, sparse
 from tqdm import tqdm
 
@@ -127,6 +128,9 @@ class LCExtractor(Machine):
         sources_mag_column: str = "F146",
         meta: Optional[dict] = None,
         dithered: bool = True,
+        dq: Optional[np.ndarray] = None,
+        dumo: Optional[np.ndarray] = None,
+        dq_mask: Union[str, int, RomanDQMask] = "soft",
     ) -> None:
         """
         Repeated optional parameters are described in `Machine`.
@@ -178,17 +182,23 @@ class LCExtractor(Machine):
 
         self.meta = meta
         self.dithered = dithered
+        self.dq_mask = dq_mask if isinstance(dq_mask, RomanDQMask) else RomanDQMask(dq_mask)
+        if isinstance(self.meta, dict):
+            self.meta.setdefault("DQ_MODE", self.dq_mask.mode)
 
         # keep 2d image shape
         self.image_shape = flux.shape[1:]
         self.sources_mag_column = sources_mag_column
 
-        flux = flux.reshape((-1, np.multiply(*self.image_shape)))
-        flux_err = flux_err.reshape((-1, np.multiply(*self.image_shape)))
-        ra = ra.reshape((-1, np.multiply(*self.image_shape)))
-        dec = dec.reshape((-1, np.multiply(*self.image_shape)))
-        row = row.reshape((-1, np.multiply(*self.image_shape)))
-        column = column.reshape((-1, np.multiply(*self.image_shape)))
+        npix = np.multiply(*self.image_shape)
+        flux = flux.reshape((-1, npix))
+        flux_err = flux_err.reshape((-1, npix))
+        ra = ra.reshape((-1, npix))
+        dec = dec.reshape((-1, npix))
+        row = row.reshape((-1, npix))
+        column = column.reshape((-1, npix))
+        self.dq = dq.reshape((-1, npix)) if dq is not None else None
+        self.dumo = dumo.reshape((-1, npix)) if dumo is not None else None
 
         # init `machine` object
         super().__init__(
@@ -401,6 +411,9 @@ class LCExtractor(Machine):
         #     magnitude_limit=magnitude_bright_limit, tolerance=10
         # )
         self.pixel_mask = ~self.sat_pixel_mask #& self.non_bright_source_mask
+        if getattr(self, "dq", None) is not None:
+            self.dq_pixel_mask = self.dq_mask.good_mask(self.dq)
+            self.pixel_mask &= self.dq_pixel_mask
 
         # if not hasattr(self, "source_mask"):
         #     self._get_source_mask()
@@ -1199,6 +1212,7 @@ class LCExtractor(Machine):
         dia_oot_mask: Optional[np.ndarray] = None,
         fit_dia_bkg: Optional[bool] = None,
         use_fitted_offsets_for_dia: bool = True,
+        use_dumo: bool = False,
     ) -> None:
         """
         Fits PRF photometry for the given targets in the image accounting for background
@@ -1762,6 +1776,72 @@ class LCExtractor(Machine):
                 oot_mask=dia_oot_mask,
                 use_fitted_offsets=use_fitted_offsets_for_dia,
             )
+
+        if use_dumo:
+            if getattr(self, "dumo", None) is None:
+                raise ValueError(
+                    "use_dumo=True requires `dumo` array to be passed to LCExtractor."
+                )
+            orig_flux = self.flux
+            orig_sat_mask = self.sat_pixel_mask
+            orig_pixel_mask = self.pixel_mask.copy()
+            orig_lcs = self.lcs
+            orig_attrs = {
+                k: getattr(self, k)
+                for k in (
+                    "prf_drow",
+                    "prf_dcol",
+                    "prf_fit_flags",
+                    "scene_model",
+                    "bkg_flux",
+                    "bkg_flux_err",
+                    "bkg_model",
+                    "bkg_model_err",
+                    "diff_flux",
+                    "diff_flux_err",
+                )
+                if hasattr(self, k)
+            }
+            try:
+                self.flux = orig_flux + np.nan_to_num(
+                    self.dumo.astype(orig_flux.dtype, copy=False), nan=0.0
+                )
+                self._mask_pixels()
+                self.lcs = {}
+                self.fit_prf_photometry(
+                    targets=targets,
+                    model_bkg=model_bkg,
+                    bkg_nknots=bkg_nknots,
+                    bkg_sigma=bkg_sigma,
+                    do_aperture=do_aperture,
+                    aperture_radius=aperture_radius,
+                    do_isophote=do_isophote,
+                    fit_offsets=fit_offsets,
+                    offset_max_iter=offset_max_iter,
+                    offset_threshold=offset_threshold,
+                    use_analytic_grad=use_analytic_grad,
+                    solver_method=solver_method,
+                    do_dia=do_dia,
+                    dia_oversampling=dia_oversampling,
+                    dia_lambda_smooth=dia_lambda_smooth,
+                    dia_robust=dia_robust,
+                    dia_oot_mask=dia_oot_mask,
+                    fit_dia_bkg=fit_dia_bkg,
+                    use_fitted_offsets_for_dia=use_fitted_offsets_for_dia,
+                    use_dumo=False,
+                )
+                for t_idx, dumo_dict in self.lcs.items():
+                    if t_idx not in orig_lcs:
+                        orig_lcs[t_idx] = {}
+                    for k, v in dumo_dict.items():
+                        orig_lcs[t_idx][f"dumo_{k}"] = v
+            finally:
+                self.flux = orig_flux
+                self.sat_pixel_mask = orig_sat_mask
+                self.pixel_mask = orig_pixel_mask
+                self.lcs = orig_lcs
+                for k, v in orig_attrs.items():
+                    setattr(self, k, v)
 
         return
 
