@@ -29,10 +29,10 @@ import astropy.units as u
 import numpy as np
 import pandas as pd
 from astropy.coordinates import SkyCoord
-from tqdm.auto import tqdm
 from roman_cuts.com import make_cutout
 from roman_cuts.com.io import _get_default_mission, _open_asdf
 from roman_epsf import fetch_crds_epsf, load_crds_epsf, load_epsf
+from tqdm.auto import tqdm
 
 from roman_lcs import LCExtractor, PhotutilsPSFAdapter
 from roman_lcs.catalog import format_coord_id, load_catalog
@@ -118,6 +118,12 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Whether to also run data + dumo extraction (appended with dumo_ prefix).",
+    )
+    parser.add_argument(
+        "--s3",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Stream public L2 ASDFs directly from AWS S3 (auto-enabled in --smdc; disabled locally).",
     )
     parser.add_argument(
         "--catalog",
@@ -552,6 +558,7 @@ def extract_batch_lightcurves(
     env_file: Optional[str] = None,
     smdc: bool = False,
     execution_plan: int = 1,
+    use_s3: Optional[bool] = None,
 ) -> None:
     """Execute batch light curve extraction for a list of targets."""
     t0_batch = time.time()
@@ -657,6 +664,7 @@ def extract_batch_lightcurves(
             max_files=max_files,
             force_mast=mast_l2,
             execution_plan=execution_plan,
+            use_s3=use_s3,
         )
 
     if not l2_files:
@@ -930,6 +938,7 @@ def main() -> None:
         env_file=args.env_file,
         smdc=args.smdc,
         execution_plan=args.execution_plan,
+        use_s3=args.s3,
     )
 
 
