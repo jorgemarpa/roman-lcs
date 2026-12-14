@@ -148,7 +148,14 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--n-workers", type=int, default=8, help="Number of worker processes for cutout extraction.")
     parser.add_argument("--plot", action="store_true", help="Generate and save diagnostic multi-panel figure.")
 
-    return parser.parse_args(args)
+    ns = parser.parse_args(args)
+
+    if not (0.0 <= ns.ra < 360.0):
+        parser.error(f"--ra {ns.ra} is out of range [0, 360). Did you drop the decimal point?")
+    if not (-90.0 <= ns.dec <= 90.0):
+        parser.error(f"--dec {ns.dec} is out of range [-90, 90]. Did you drop the decimal point?")
+
+    return ns
 
 
 def normalize_detector(detector_arg: Union[str, int]) -> Tuple[int, str]:
@@ -561,13 +568,32 @@ def _lookup_catalog_photometry(
     return "N/A"
 
 
-def _format_metadata_summary(extractor: LCExtractor, target_idx: int) -> str:
-    """Build observation and target metadata summary text for the diagnostic header card."""
+def _pkg_version(name: str) -> str:
+    """Return installed version string for *name*, or 'N/A' if not found."""
+    try:
+        import importlib.metadata as _im
+        return _im.version(name)
+    except Exception:
+        return "N/A"
+
+
+def _format_metadata_summary(
+    extractor: LCExtractor,
+    target_idx: int,
+    meta_df: Optional[Any] = None,
+) -> tuple:
+    """Build three-column metadata text for the header card.
+
+    Returns (obs_text, sw_text, target_text).
+    """
+    import datetime
+
     meta = getattr(extractor, "meta", {}) or {}
     pid_val = meta.get("PID", meta.get("PROGRAM", "N/A"))
     sca_val = meta.get("SCA", meta.get("DETECTOR", "N/A"))
     filt_val = str(meta.get("FILTER", "N/A"))
     tid_val = meta.get("TARGETID", str(target_idx))
+    exec_plan = meta.get("EXECPLAN", "N/A")
 
     times = np.asarray(extractor.time, dtype=np.float64)
     finite_t = times[np.isfinite(times)]
@@ -590,7 +616,8 @@ def _format_metadata_summary(extractor: LCExtractor, target_idx: int) -> str:
     dec_val = float(src_row.get("dec", meta.get("DEC_OBJ", np.nan)))
 
     flux_col = getattr(extractor, "sources_flux_column", None)
-    f146_str = _lookup_catalog_photometry(src_row, "F146", flux_col)
+    filt_str = str(filt_val).upper()
+    phot1 = _lookup_catalog_photometry(src_row, filt_str, flux_col)
     f087_str = _lookup_catalog_photometry(src_row, "F087", flux_col)
     f213_str = _lookup_catalog_photometry(src_row, "F213", flux_col)
 
@@ -602,23 +629,55 @@ def _format_metadata_summary(extractor: LCExtractor, target_idx: int) -> str:
     else:
         pos_str = "N/A"
 
-    lines = [
-        "OBSERVATION",
-        f"  PID / SCA : {pid_val} / {sca_val}",
-        f"  Filter    : {filt_val}",
-        f"  Start     : {start_str}",
-        f"  End       : {end_str}",
-        f"  Elapsed   : {elapsed_str}",
-        "",
-        "TARGET",
-        f"  ID        : {tid_val}",
-        f"  RA, Dec   : {ra_val:.5f}, {dec_val:.5f}",
-        f"  F146      : {f146_str}",
-        f"  F087      : {f087_str}",
-        f"  F213      : {f213_str}",
-        f"  Avg (X,Y) : {pos_str}",
-    ]
-    return "\n".join(lines)
+    # Pipeline version from cutout metadata, then extractor meta, then N/A
+    romancal_ver = "N/A"
+    if meta_df is not None and hasattr(meta_df, "columns"):
+        if "calibration_software_version" in meta_df.columns:
+            vals = meta_df["calibration_software_version"].dropna().unique()
+            if len(vals):
+                romancal_ver = str(vals[0])
+    if romancal_ver == "N/A":
+        romancal_ver = str(meta.get("ROMANCAL_VERSION", meta.get("CAL_VER", "N/A")))
+
+    cat_file = str(meta.get("CATFILE", "N/A"))
+    epsf_file = str(meta.get("EPSFFILE", "N/A"))
+    epsf_src = "CRDS" if "crds" in epsf_file.lower() else "roman-epsf"
+    run_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    obs_text = "\n".join([
+        "─── OBSERVATIONS ──────────────────────",
+        f"  PID / SCA     : {pid_val} / {sca_val}",
+        f"  Filter        : {filt_val}",
+        f"  Exec Plan     : {exec_plan}",
+        f"  Start         : {start_str}",
+        f"  End           : {end_str}",
+        f"  Elapsed       : {elapsed_str}",
+    ])
+
+    sw_text = "\n".join([
+        "─── SOFTWARE ──────────────────────────",
+        f"  romancal      : {romancal_ver}",
+        f"  roman-lcs     : {_pkg_version('roman-lcs')}",
+        f"  roman-cuts    : {_pkg_version('roman-cuts')}",
+        f"  roman-epsf    : {_pkg_version('roman-epsf')}",
+        f"  ePSF source   : {epsf_src}",
+        f"  ePSF file     : {epsf_file}",
+        f"  Catalog       : {cat_file}",
+        f"  Run date      : {run_date}",
+    ])
+
+    phot_lbl = f"  {filt_str:14s}:"
+    target_text = "\n".join([
+        "─── TARGET ────────────────────────────",
+        f"  ID            : {tid_val}",
+        f"  RA, Dec       : {ra_val:.5f}, {dec_val:.5f}",
+        f"{phot_lbl} {phot1}",
+        f"  F087          : {f087_str}",
+        f"  F213          : {f213_str}",
+        f"  Avg pix (X,Y) : {pos_str}",
+    ])
+
+    return obs_text, sw_text, target_text
 
 
 def _symmetric_div_norm(arr: np.ndarray) -> mcolors.TwoSlopeNorm:
@@ -710,7 +769,7 @@ def _plot_lc_panel(
     ax.set_title(title)
     ax.grid(True, alpha=0.3)
     if has_any:
-        ax.legend(loc="best", fontsize=8, ncol=2)
+        ax.legend(loc="best", fontsize=10, ncol=2)
     else:
         ax.text(
             0.5,
@@ -731,48 +790,49 @@ def plot_diagnostics(
     output_png: str,
     dq_3d: Optional[np.ndarray] = None,
     random_seed: Optional[int] = None,
+    meta_df: Optional[Any] = None,
 ) -> None:
     """
-    Generate and save a 5x3 multi-panel diagnostic figure containing:
-    Row 0: Metadata summary | Random epoch cutout + aperture_snr | Pixel DQ mask (log bitmask)
-    Row 1: PRF model scene (random epoch) | Time-averaged residual | Oversampled ePSF model
-    Row 2: DIA reference image | Difference image (random epoch) | PSF & PSF_DIA residual histogram
-    Row 3: Direct PSF & corrected aperture light curves (time relative to first point)
-    Row 4: DIA PSF & corrected aperture light curves (shared relative time axis)
+    Generate and save a 6-row multi-panel diagnostic figure:
+
+    Row 0 (full width): Two-column metadata summary (observation + software | target + photometry)
+    Row 1: Cutout image (random epoch) | DQ pixel mask (binary, mask used) | ePSF model
+    Row 2: ePSF model scene (random epoch) | Time-averaged PSF residual | dx vs dy centroid offsets
+    Row 3: DIA reference image | DIA time-averaged difference | PSF & PSF_DIA residual histogram
+    Row 4: Direct PSF & corrected aperture light curves (full width)
+    Row 5: DIA PSF & corrected aperture light curves (full width, shared time axis)
     """
     nt = extractor.nt
     ny, nx = extractor.image_shape
     rng = np.random.default_rng(random_seed)
     t_rand = int(rng.integers(0, nt)) if nt > 0 else 0
 
-    fig = plt.figure(figsize=(17, 21), layout="constrained")
+    fig = plt.figure(figsize=(17, 24), layout="constrained")
     gs = fig.add_gridspec(
-        5,
+        6,
         3,
-        height_ratios=[1.05, 1.0, 1.0, 0.95, 0.95],
+        height_ratios=[0.75, 1.0, 1.0, 1.0, 0.95, 0.95],
     )
 
     t_lcs = extractor.lcs[target_idx]
     scene_3d = extractor.scene_model_cube.reshape((nt, ny, nx))
 
-    # Row 0, Col 0: Metadata Box
-    ax_meta = fig.add_subplot(gs[0, 0])
+    # ── Row 0: Full-width metadata card (three equal columns) ──────────────────
+    ax_meta = fig.add_subplot(gs[0, :])
     ax_meta.axis("off")
-    meta_text = _format_metadata_summary(extractor, target_idx)
-    ax_meta.text(
-        0.04,
-        0.96,
-        meta_text,
-        va="top",
-        ha="left",
-        transform=ax_meta.transAxes,
-        family="monospace",
-        fontsize=9,
-        bbox={"boxstyle": "round,pad=0.55", "facecolor": "#f6f8fa", "edgecolor": "#cbd5e1"},
-    )
+    obs_text, sw_text, target_text = _format_metadata_summary(extractor, target_idx, meta_df=meta_df)
+    _meta_kw = dict(va="top", ha="left", transform=ax_meta.transAxes, family="monospace", fontsize=10.5)
+    ax_meta.text(0.01,       0.98, obs_text,    **_meta_kw)
+    ax_meta.text(1 / 3 + 0.01, 0.98, sw_text,  **_meta_kw)
+    ax_meta.text(2 / 3 + 0.01, 0.98, target_text, **_meta_kw)
+    ax_meta.patch.set(linewidth=1.2, edgecolor="#cbd5e1", facecolor="#f6f8fa", visible=True, zorder=-1)
+    ax_meta.axvline(1 / 3, color="#cbd5e1", lw=1.0)
+    ax_meta.axvline(2 / 3, color="#cbd5e1", lw=1.0)
 
-    # Row 0, Col 1: Image at random epoch with aperture_snr overlay via plot_img_aperture (no DQ markers)
-    ax_cut = fig.add_subplot(gs[0, 1])
+    # ── Row 1 ──────────────────────────────────────────────────────────────────
+
+    # Row 1, Col 0: Cutout image at random epoch
+    ax_cut = fig.add_subplot(gs[1, 0])
     img_rand = extractor.flux_3d[t_rand]
     norm_cut = _safe_asinh_norm(img_rand)
 
@@ -797,61 +857,56 @@ def plot_diagnostics(
         cnorm=norm_cut,
         cmap="viridis",
     )
-
     other_mask = np.arange(len(scol_plot)) != target_idx
     if np.any(other_mask):
         ax_cut.scatter(scol_plot[other_mask], srow_plot[other_mask], marker=".", s=22, color="cyan", zorder=2)
-
-    legend_handles = [
-        Line2D([0], [0], marker="x", color="deeppink", lw=0, ms=7, mew=1.5, label="Target"),
-    ]
+    cut_legend = [Line2D([0], [0], marker="x", color="deeppink", lw=0, ms=8, mew=1.8, label="Target")]
     if np.any(other_mask):
-        legend_handles.append(
-            Line2D([0], [0], marker=".", color="none", markerfacecolor="cyan", markeredgecolor="cyan", ms=6, label="Sources")
+        cut_legend.append(
+            Line2D([0], [0], marker=".", color="none", markerfacecolor="cyan", markeredgecolor="cyan", ms=7, label="Sources")
         )
     if snr_mask_2d is not None:
-        legend_handles.append(
-            Patch(edgecolor="deeppink", facecolor="none", lw=1.2, label="SNR Aperture")
-        )
-    ax_cut.legend(handles=legend_handles, loc="upper right", fontsize=7.5)
+        cut_legend.append(Patch(edgecolor="deeppink", facecolor="none", lw=1.4, label="SNR Aperture"))
+    ax_cut.legend(handles=cut_legend, loc="upper right", fontsize=9)
 
-    # Row 0, Col 2: Pixel DQ mask at random epoch (log-bitmask)
-    ax_dq = fig.add_subplot(gs[0, 2])
-    if dq_3d is not None:
-        dq_frame = np.asarray(dq_3d[t_rand], dtype=np.float64)
-    elif hasattr(extractor, "pixel_mask") and extractor.pixel_mask is not None:
-        dq_frame = (~np.asarray(extractor.pixel_mask[t_rand], dtype=bool)).reshape(ny, nx).astype(np.float64)
+    # Row 1, Col 1: Binary DQ pixel mask (masked = 1, good = 0)
+    ax_dq = fig.add_subplot(gs[1, 1])
+    if hasattr(extractor, "pixel_mask") and extractor.pixel_mask is not None:
+        pm = extractor.pixel_mask
+        # pixel_mask is True where pixels are GOOD; masked pixels are False
+        good_frame = np.asarray(pm[t_rand], dtype=bool).reshape(ny, nx)
+        masked_frame = (~good_frame).astype(np.float32)
+    elif dq_3d is not None:
+        dq_frame = np.asarray(dq_3d[t_rand], dtype=np.uint32)
+        # get the dq_mask used by the extractor
+        dq_mask_obj = getattr(extractor, "dq_mask", None)
+        if dq_mask_obj is not None and hasattr(dq_mask_obj, "good_mask"):
+            good_frame = dq_mask_obj.good_mask(dq_frame)
+            masked_frame = (~np.asarray(good_frame, dtype=bool)).astype(np.float32)
+        else:
+            masked_frame = (dq_frame > 0).astype(np.float32)
     else:
-        dq_frame = np.zeros((ny, nx), dtype=np.float64)
-    dq_log = np.log2(dq_frame + 1.0)
-    n_flagged = int(np.sum(dq_frame > 0))
-    vmax_dq = max(float(np.nanmax(dq_log)), 1.0)
-    im_dq = ax_dq.imshow(dq_log, origin="lower", cmap="inferno", vmin=0.0, vmax=vmax_dq)
-    plt.colorbar(im_dq, ax=ax_dq, fraction=0.046, pad=0.04, label="log2(DQ + 1)")
-    ax_dq.set_title(f"Pixel DQ Bitmask (Epoch {t_rand}, {n_flagged} flagged)")
+        masked_frame = np.zeros((ny, nx), dtype=np.float32)
+
+    n_flagged = int(np.sum(masked_frame > 0))
+    n_total = ny * nx
+    frac_str = f"{100.0 * n_flagged / max(n_total, 1):.1f}%"
+
+    # Determine mask mode label for the title
+    dq_mask_obj = getattr(extractor, "dq_mask", None)
+    if dq_mask_obj is not None:
+        dq_mode = getattr(dq_mask_obj, "mode", None) or getattr(dq_mask_obj, "name", None)
+        if dq_mode is None:
+            # fall back to repr
+            dq_mode = repr(dq_mask_obj).split("(")[0]
+    else:
+        dq_mode = "unknown"
+    dq_title = f"DQ Mask ('{dq_mode}') — Epoch {t_rand}\n{n_flagged}/{n_total} px flagged ({frac_str})"
+
+    ax_dq.imshow(masked_frame, origin="lower", cmap="Reds", vmin=0.0, vmax=1.0)
+    ax_dq.set_title(dq_title, fontsize=9)
     ax_dq.set_xlabel("Pixel Column")
     ax_dq.set_ylabel("Pixel Row")
-
-    # Row 1, Col 0: PRF model scene at random epoch in flux space (scene_model_cube)
-    ax_scene = fig.add_subplot(gs[1, 0])
-    scene_rand = scene_3d[t_rand]
-    im_sc = ax_scene.imshow(scene_rand, origin="lower", cmap="viridis", norm=norm_cut)
-    plt.colorbar(im_sc, ax=ax_scene, fraction=0.046, pad=0.04, label="Flux [DN/s]")
-    ax_scene.set_title(f"PRF Model Scene Flux (Epoch {t_rand})")
-    ax_scene.set_xlabel("Pixel Column")
-    ax_scene.set_ylabel("Pixel Row")
-
-    # Row 1, Col 1: Time-averaged residual image (Flux - Scene)
-    ax_avgres = fig.add_subplot(gs[1, 1])
-    res_psf_3d = extractor.flux_3d - scene_3d
-    mean_res = np.nanmean(res_psf_3d, axis=0)
-    im_ar = ax_avgres.imshow(
-        mean_res, origin="lower", cmap="RdBu_r", norm=_symmetric_div_norm(mean_res)
-    )
-    plt.colorbar(im_ar, ax=ax_avgres, fraction=0.046, pad=0.04, label="Mean(Data - Model) [DN/s]")
-    ax_avgres.set_title("Time-Averaged PSF Residual")
-    ax_avgres.set_xlabel("Pixel Column")
-    ax_avgres.set_ylabel("Pixel Row")
 
     # Row 1, Col 2: Oversampled ePSF model
     ax_epsf = fig.add_subplot(gs[1, 2])
@@ -870,8 +925,63 @@ def plot_diagnostics(
     ax_epsf.set_xlabel("Subpixel X")
     ax_epsf.set_ylabel("Subpixel Y")
 
-    # Row 2, Col 0: DIA Reference Image
-    ax_ref = fig.add_subplot(gs[2, 0])
+    # ── Row 2 ──────────────────────────────────────────────────────────────────
+
+    # Row 2, Col 0: ePSF model scene at random epoch
+    ax_scene = fig.add_subplot(gs[2, 0])
+    scene_rand = scene_3d[t_rand]
+    im_sc = ax_scene.imshow(scene_rand, origin="lower", cmap="viridis", norm=norm_cut)
+    plt.colorbar(im_sc, ax=ax_scene, fraction=0.046, pad=0.04, label="Flux [DN/s]")
+    ax_scene.set_title(f"ePSF Model Scene Flux (Epoch {t_rand})")
+    ax_scene.set_xlabel("Pixel Column")
+    ax_scene.set_ylabel("Pixel Row")
+
+    # Row 2, Col 1: Time-averaged PSF residual
+    ax_avgres = fig.add_subplot(gs[2, 1])
+    res_psf_3d = extractor.flux_3d - scene_3d
+    mean_res = np.nanmean(res_psf_3d, axis=0)
+    im_ar = ax_avgres.imshow(
+        mean_res, origin="lower", cmap="RdBu_r", norm=_symmetric_div_norm(mean_res)
+    )
+    plt.colorbar(im_ar, ax=ax_avgres, fraction=0.046, pad=0.04, label="Mean(Data - Model) [DN/s]")
+    ax_avgres.set_title("Time-Averaged ePSF Residual")
+    ax_avgres.set_xlabel("Pixel Column")
+    ax_avgres.set_ylabel("Pixel Row")
+
+    # Row 2, Col 2: dx vs dy centroid offsets from PSF fitting
+    # lc_extractor stores offsets as "dcol" (column = x) and "drow" (row = y)
+    ax_offsets = fig.add_subplot(gs[2, 2])
+    psf_lc = t_lcs.get("psf", {})
+    dx_arr = np.asarray(psf_lc.get("dcol", []), dtype=np.float64)
+    dy_arr = np.asarray(psf_lc.get("drow", []), dtype=np.float64)
+    t_arr = np.asarray(extractor.time, dtype=np.float64)
+    if len(dx_arr) > 0 and len(dy_arr) > 0 and len(dx_arr) == len(dy_arr):
+        finite_off = np.isfinite(dx_arr) & np.isfinite(dy_arr)
+        if np.any(finite_off):
+            sc = ax_offsets.scatter(
+                dx_arr[finite_off], dy_arr[finite_off],
+                c=t_arr[finite_off] if len(t_arr) == len(dx_arr) else np.arange(np.sum(finite_off)),
+                cmap="plasma", s=14, alpha=0.75, zorder=3,
+            )
+            plt.colorbar(sc, ax=ax_offsets, fraction=0.046, pad=0.04,
+                         label="Time [JD/MJD]" if t_arr[0] < 2_400_000.0 else "Time [JD]")
+            ax_offsets.axhline(0, color="0.5", lw=0.8, ls="--")
+            ax_offsets.axvline(0, color="0.5", lw=0.8, ls="--")
+            ax_offsets.set_xlabel("dx [pix]")
+            ax_offsets.set_ylabel("dy [pix]")
+            ax_offsets.set_title("PSF Centroid Offsets (dx vs dy)")
+            ax_offsets.grid(True, alpha=0.25)
+        else:
+            ax_offsets.axis("off")
+            ax_offsets.text(0.5, 0.5, "No finite centroid offsets", ha="center", va="center", color="0.45")
+    else:
+        ax_offsets.axis("off")
+        ax_offsets.text(0.5, 0.5, "Centroid Offsets\nNot Available\n(enable fit_offsets)", ha="center", va="center", color="0.45", fontsize=11)
+
+    # ── Row 3 ──────────────────────────────────────────────────────────────────
+
+    # Row 3, Col 0: DIA Reference Image
+    ax_ref = fig.add_subplot(gs[3, 0])
     dia_ref = getattr(extractor, "dia_reference", {}).get(target_idx)
     if dia_ref is not None and "ref_img" in dia_ref:
         ref_img = np.asarray(dia_ref["ref_img"], dtype=np.float64)
@@ -884,24 +994,24 @@ def plot_diagnostics(
     ax_ref.set_xlabel("Pixel Column")
     ax_ref.set_ylabel("Pixel Row")
 
-    # Row 2, Col 1: Difference Image at same random epoch
-    ax_diff = fig.add_subplot(gs[2, 1])
+    # Row 3, Col 1: Time-averaged DIA difference image
+    ax_diff = fig.add_subplot(gs[3, 1])
     diff_3d = extractor.diff_flux_3d if hasattr(extractor, "diff_flux_3d") else None
     if diff_3d is not None:
-        diff_rand = diff_3d[t_rand]
+        mean_diff = np.nanmean(diff_3d, axis=0)
         im_df = ax_diff.imshow(
-            diff_rand, origin="lower", cmap="RdBu_r", norm=_symmetric_div_norm(diff_rand)
+            mean_diff, origin="lower", cmap="RdBu_r", norm=_symmetric_div_norm(mean_diff)
         )
-        plt.colorbar(im_df, ax=ax_diff, fraction=0.046, pad=0.04, label="Diff Flux [DN/s]")
-        ax_diff.set_title(f"DIA Difference Image (Epoch {t_rand})")
+        plt.colorbar(im_df, ax=ax_diff, fraction=0.046, pad=0.04, label="Mean Diff Flux [DN/s]")
+        ax_diff.set_title("DIA Time-Averaged Difference Image")
     else:
         ax_diff.axis("off")
         ax_diff.text(0.5, 0.5, "DIA Difference Cube\nNot Available", ha="center", va="center", color="0.45")
     ax_diff.set_xlabel("Pixel Column")
     ax_diff.set_ylabel("Pixel Row")
 
-    # Row 2, Col 2: Histogram of all-pixel, all-epoch residuals (PSF vs PSF_DIA)
-    ax_hist = fig.add_subplot(gs[2, 2])
+    # Row 3, Col 2: Histogram of all-pixel, all-epoch residuals (PSF vs PSF_DIA)
+    ax_hist = fig.add_subplot(gs[3, 2])
     valid_3d = (
         np.asarray(extractor.pixel_mask, dtype=bool).reshape((nt, ny, nx))
         if hasattr(extractor, "pixel_mask") and extractor.pixel_mask is not None
@@ -928,61 +1038,43 @@ def plot_diagnostics(
         if len(psf_res_flat) > 0:
             rms_p = float(np.sqrt(np.mean(psf_res_flat ** 2)))
             ax_hist.hist(
-                psf_res_flat,
-                bins=bins,
-                density=True,
-                histtype="step",
-                lw=1.6,
-                color="tab:blue",
-                label=f"PSF (RMS={rms_p:.3f})",
+                psf_res_flat, bins=bins, density=True, histtype="step", lw=1.8,
+                color="tab:blue", label=f"PSF (RMS={rms_p:.3f})",
             )
         if len(dia_res_flat) > 0:
             rms_d = float(np.sqrt(np.mean(dia_res_flat ** 2)))
             ax_hist.hist(
-                dia_res_flat,
-                bins=bins,
-                density=True,
-                histtype="step",
-                lw=1.6,
-                color="tab:red",
-                label=f"PSF_DIA (RMS={rms_d:.3f})",
+                dia_res_flat, bins=bins, density=True, histtype="step", lw=1.8,
+                color="tab:red", label=f"PSF_DIA (RMS={rms_d:.3f})",
             )
         ax_hist.set_yscale("log")
-        ax_hist.legend(loc="upper right", fontsize=8)
+        ax_hist.legend(loc="upper right", fontsize=10)
     ax_hist.set_title("All-Pixel / All-Epoch Residuals")
     ax_hist.set_xlabel("Residual Flux [DN/s]")
     ax_hist.set_ylabel("Normalized Density")
     ax_hist.grid(True, alpha=0.25)
 
-    # Row 3 & Row 4: Direct vs DIA Photometry Light Curves (shared relative time)
+    # ── Rows 4 & 5: Light Curves ───────────────────────────────────────────────
     times = np.asarray(extractor.time, dtype=np.float64)
     finite_t = times[np.isfinite(times)]
     t0 = float(finite_t[0]) if len(finite_t) > 0 else 0.0
     t_unit_tag = "MJD" if t0 < 2_400_000.0 else "JD"
 
-    ax_lc_dir = fig.add_subplot(gs[3, :])
+    ax_lc_dir = fig.add_subplot(gs[4, :])
     _plot_lc_panel(
-        ax=ax_lc_dir,
-        t_lcs=t_lcs,
-        t0=t0,
-        psf_key="psf",
-        psf_label="Direct PSF",
-        ap_suffix="",
+        ax=ax_lc_dir, t_lcs=t_lcs, t0=t0,
+        psf_key="psf", psf_label="Direct PSF", ap_suffix="",
         title="Direct Photometry (PSF & Corrected Apertures)",
     )
 
-    ax_lc_dia = fig.add_subplot(gs[4, :], sharex=ax_lc_dir)
+    ax_lc_dia = fig.add_subplot(gs[5, :], sharex=ax_lc_dir)
     _plot_lc_panel(
-        ax=ax_lc_dia,
-        t_lcs=t_lcs,
-        t0=t0,
-        psf_key="psf_dia",
-        psf_label="DIA PSF (+Ref)",
-        ap_suffix="_dia",
+        ax=ax_lc_dia, t_lcs=t_lcs, t0=t0,
+        psf_key="psf_dia", psf_label="DIA PSF (+Ref)", ap_suffix="_dia",
         title="DIA Photometry (PSF & Corrected Apertures + Reference Flux)",
     )
     plt.setp(ax_lc_dir.get_xticklabels(), visible=False)
-    ax_lc_dia.set_xlabel(f"Time - {t0:.4f} [{t_unit_tag} days]")
+    ax_lc_dia.set_xlabel(f"Time − {t0:.4f} [{t_unit_tag} days]")
 
     os.makedirs(os.path.dirname(os.path.abspath(output_png)), exist_ok=True)
     plt.savefig(output_png, dpi=150, bbox_inches="tight")
@@ -1219,6 +1311,16 @@ def extract_lightcurve(
     if exec_plan is not None:
         metadata["EXECPLAN"] = exec_plan
 
+    # Romancal pipeline version from the cutout metadata dataframe
+    if "calibration_software_version" in meta_df.columns:
+        cal_vers = meta_df["calibration_software_version"].dropna().unique()
+        if len(cal_vers):
+            metadata["ROMANCAL_VERSION"] = str(cal_vers[0])
+    if "calibration_software_name" in meta_df.columns:
+        cal_names = meta_df["calibration_software_name"].dropna().unique()
+        if len(cal_names):
+            metadata["CAL_SOFTWARE"] = str(cal_names[0])
+
     # 8. Instantiate LCExtractor
     extractor = LCExtractor(
         time=meta_df["mid_time"].to_numpy(),
@@ -1306,6 +1408,7 @@ def extract_lightcurve(
             epsf_model=epsf_model,
             output_png=plot_path,
             dq_3d=cube[2] if len(cube) > 2 else None,
+            meta_df=meta_df,
         )
 
     return output_path
