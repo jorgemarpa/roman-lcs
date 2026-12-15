@@ -1207,7 +1207,7 @@ class LCExtractor(Machine):
         solver_method: str = "cholesky",
         do_dia: bool = False,
         dia_oversampling: int = 6,
-        dia_lambda_smooth: float = 0.1,
+        dia_lambda_smooth: float = 0.01,
         dia_robust: bool = False,
         dia_oot_mask: Optional[np.ndarray] = None,
         fit_dia_bkg: Optional[bool] = None,
@@ -1262,7 +1262,7 @@ class LCExtractor(Machine):
             Oversampling factor for `blotblob.BlotBlob.fitSceneModel` and oversampled
             reference metric evaluation. Default is 6.
         dia_lambda_smooth : float, optional
-            Smoothing penalty passed to `blotblob.BlotBlob.fitSceneModel`. Default is 0.1.
+            Smoothing penalty passed to `blotblob.BlotBlob.fitSceneModel`. Default is 0.01.
         dia_robust : bool, optional
             Whether to use Huber robust spline fitting (`RobustPenaltySpline2D`) in
             `blotblob.BlotBlob.fitSceneModel`. Default is False.
@@ -1889,7 +1889,7 @@ class LCExtractor(Machine):
         self,
         target_idx: int,
         oversampling: int = 6,
-        lambda_smooth: float = 0.1,
+        lambda_smooth: float = 0.01,
         robust: bool = False,
         deg: int = 3,
         oot_mask: Optional[np.ndarray] = None,
@@ -2349,7 +2349,7 @@ class LCExtractor(Machine):
         fit_dia_bkg: bool,
         solver_method: str,
         oversampling: int = 6,
-        lambda_smooth: float = 0.1,
+        lambda_smooth: float = 0.01,
         robust: bool = False,
         oot_mask: Optional[np.ndarray] = None,
         use_fitted_offsets: bool = True,
